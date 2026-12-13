@@ -61,7 +61,7 @@ OM Tracker 由三条并行流水线组成，全程在手机端侧离线运行：
   keyPassword=...
   ```
 
-## 致谢与第三方开源组件
+## 第三方开源组件
 
 - [Miuix](https://github.com/compose-miuix-ui/miuix) — 本应用界面基于 Miuix（Compose Multiplatform UI 组件库）构建
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) — 端侧模型推理与 XNNPACK / NNAPI 硬件加速
