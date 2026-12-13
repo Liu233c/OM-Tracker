@@ -14,9 +14,20 @@ OM Tracker 以悬浮层的方式工作在系统相机之上：你可以继续使
 
 ## 界面预览
 
-| 系统相机悬浮追踪 | 主页状态总览 | 智能追踪设置 | 云台控制 |
-| :---: | :---: | :---: | :---: |
-| ![系统相机悬浮追踪](docs/images/tracking_camera.jpg) | ![主页状态总览](docs/images/home.jpg) | ![智能追踪设置](docs/images/tracking_settings.jpg) | ![云台控制](docs/images/gimbal_control.jpg) |
+<table>
+  <tr>
+    <th align="center" width="25%">系统相机悬浮追踪</th>
+    <th align="center" width="25%">主页状态总览</th>
+    <th align="center" width="25%">智能追踪设置</th>
+    <th align="center" width="25%">云台控制</th>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/images/tracking_camera.jpg" width="200" alt="系统相机悬浮追踪" /></td>
+    <td align="center" width="25%"><img src="docs/images/home.jpg" width="200" alt="主页状态总览" /></td>
+    <td align="center" width="25%"><img src="docs/images/tracking_settings.jpg" width="200" alt="智能追踪设置" /></td>
+    <td align="center" width="25%"><img src="docs/images/gimbal_control.jpg" width="200" alt="云台控制" /></td>
+  </tr>
+</table>
 
 ## 核心技术原理
 
