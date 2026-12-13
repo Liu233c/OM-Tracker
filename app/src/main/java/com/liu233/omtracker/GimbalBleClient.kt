@@ -1,0 +1,447 @@
+package com.liu233.omtracker
+
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+@SuppressLint("MissingPermission")
+class GimbalBleClient private constructor(private val ctx: Context) {
+
+    interface Listener {
+        fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean)
+        fun onStateChanged(state: String, ready: Boolean, mtu: Int)
+        fun onAttitude(yaw: Float, pitch: Float, roll: Float, mode: Int)
+    }
+
+    companion object {
+        val UUID_SERVICE_MAIN: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
+        val UUID_CHAR_WRITE: UUID   = UUID.fromString("0000fff5-0000-1000-8000-00805f9b34fb")
+        val UUID_CHAR_NOTIFY: UUID  = UUID.fromString("0000fff4-0000-1000-8000-00805f9b34fb")
+        val UUID_SERVICE_GATT: UUID = UUID.fromString("00001801-0000-1000-8000-00805f9b34fb")
+        val UUID_CHAR_SVC_CHG: UUID = UUID.fromString("00002a05-0000-1000-8000-00805f9b34fb")
+        val UUID_CCCD: UUID         = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        @Volatile
+        private var instance: GimbalBleClient? = null
+
+        fun get(ctx: Context): GimbalBleClient =
+            instance ?: synchronized(this) {
+                instance ?: GimbalBleClient(ctx.applicationContext).also { instance = it }
+            }
+    }
+
+    private val adapter: BluetoothAdapter? =
+        (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    private val ioThread = HandlerThread("GimbalBleIO").apply { start() }
+    private val ioHandler = Handler(ioThread.looper)
+    private val listeners = CopyOnWriteArrayList<Listener>()
+
+    private var scanner: BluetoothLeScanner? = null
+    private var scanning = false
+    private val seenDevices = LinkedHashMap<String, BluetoothDevice>()
+
+    private var gatt: BluetoothGatt? = null
+    private var charWrite: BluetoothGattCharacteristic? = null
+    private var charNotify: BluetoothGattCharacteristic? = null
+    private var charSvcChg: BluetoothGattCharacteristic? = null
+
+    @Volatile var isReady: Boolean = false; private set
+    @Volatile var currentMtu: Int = 23; private set
+    @Volatile var currentState: String = "未连接"; private set
+    @Volatile var deviceName: String = ""; private set
+    @Volatile var deviceAddress: String = ""; private set
+    @Volatile var yaw: Float = 0f; private set
+    @Volatile var pitch: Float = 0f; private set
+    @Volatile var roll: Float = -90f; private set
+    @Volatile var workMode: Int = 2; private set
+    @Volatile var hasAttitude: Boolean = false; private set
+
+    private val seqGen = AtomicInteger(1)
+    private val txQueue = ConcurrentLinkedQueue<ByteArray>()
+    private val txInFlight = AtomicBoolean(false)
+    private val txWatchdog = Runnable {
+        txInFlight.set(false)
+        drainTxQueue()
+    }
+
+    private val rxBuf = ByteArray(4096)
+    private var rxLen = 0
+    private var keepaliveTick = 0
+    private var enablingSvcChg = false
+
+    private val keepaliveTask = object : Runnable {
+        override fun run() {
+            if (!isReady) return
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0x00, 0x00, byteArrayOf(0x02, 0x00))
+            keepaliveTick++
+            if (keepaliveTick % 2 == 0) {
+                val camInfo = BleDuml.buildCameraInfoPayload(41, 73, 1.0f, 4)
+                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
+                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
+                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x50, byteArrayOf(0x01, 0x04, 0x05))
+            }
+            ioHandler.postDelayed(this, 500)
+        }
+    }
+
+    fun addListener(l: Listener) {
+        if (!listeners.contains(l)) listeners.add(l)
+        l.onStateChanged(currentState, isReady, currentMtu)
+        if (hasAttitude) l.onAttitude(yaw, pitch, roll, workMode)
+    }
+
+    fun removeListener(l: Listener) {
+        listeners.remove(l)
+    }
+
+    fun startScan() {
+        val adp = adapter ?: return
+        if (!adp.isEnabled) return
+        stopScan()
+        seenDevices.clear()
+        scanner = adp.bluetoothLeScanner ?: return
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        scanning = true
+        scanner?.startScan(null, settings, scanCallback)
+        ioHandler.postDelayed({ stopScan() }, 12_000)
+    }
+
+    fun stopScan() {
+        if (scanning) {
+            runCatching { scanner?.stopScan(scanCallback) }
+        }
+        scanning = false
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val dev = result.device ?: return
+            val addr = dev.address
+            var name = dev.name ?: ""
+            var hasFff0 = false
+            result.scanRecord?.let { rec ->
+                if (name.isEmpty() && rec.deviceName != null) name = rec.deviceName!!
+                if (rec.serviceUuids?.any { it.uuid == UUID_SERVICE_MAIN } == true) hasFff0 = true
+            }
+            if (!seenDevices.containsKey(addr)) {
+                seenDevices[addr] = dev
+                if (hasFff0 || name.isNotEmpty()) {
+                    val disp = name.ifEmpty { "(无名)" }
+                    listeners.forEach { it.onScanDevice(dev, disp, result.rssi, hasFff0) }
+                }
+            }
+        }
+    }
+
+    fun connect(device: BluetoothDevice) {
+        stopScan()
+        disconnect()
+        rxLen = 0
+        txQueue.clear()
+        txInFlight.set(false)
+        deviceName = device.name ?: "Osmo Mobile"
+        deviceAddress = device.address
+        updateState("正在连接 $deviceName", false, 23)
+        gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            device.connectGatt(ctx, false, gattCallback)
+        }
+    }
+
+    fun disconnect() {
+        isReady = false
+        ioHandler.removeCallbacks(keepaliveTask)
+        ioHandler.removeCallbacks(txWatchdog)
+        txQueue.clear()
+        txInFlight.set(false)
+        runCatching {
+            gatt?.disconnect()
+            gatt?.close()
+        }
+        gatt = null
+        charWrite = null
+        charNotify = null
+        charSvcChg = null
+        updateState("未连接", false, 23)
+    }
+
+    private fun updateState(st: String, rdy: Boolean, mtu: Int) {
+        currentState = st
+        isReady = rdy
+        currentMtu = mtu
+        listeners.forEach { it.onStateChanged(st, rdy, mtu) }
+    }
+
+    private fun refreshGattCache(g: BluetoothGatt) {
+        runCatching { g.javaClass.getMethod("refresh").invoke(g) }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                ioHandler.removeCallbacks(keepaliveTask)
+                updateState("连接异常($status)", false, currentMtu)
+                return
+            }
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                updateState("已连接，协商MTU...", false, 23)
+                refreshGattCache(g)
+                if (!g.requestMtu(517)) g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                ioHandler.removeCallbacks(keepaliveTask)
+                updateState("已断开", false, 23)
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            updateState("MTU=$mtu 发现服务...", false, mtu)
+            g.discoverServices()
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            val svc = g.getService(UUID_SERVICE_MAIN)
+            if (svc == null) {
+                updateState("非兼容云台设备(无FFF0)", false, currentMtu)
+                return
+            }
+            charWrite = svc.getCharacteristic(UUID_CHAR_WRITE)
+            charNotify = svc.getCharacteristic(UUID_CHAR_NOTIFY)
+            if (charWrite == null || charNotify == null) {
+                updateState("缺少 FFF5/FFF4", false, currentMtu)
+                return
+            }
+            charSvcChg = g.getService(UUID_SERVICE_GATT)?.getCharacteristic(UUID_CHAR_SVC_CHG)
+            if (charSvcChg?.getDescriptor(UUID_CCCD) != null) {
+                enablingSvcChg = true
+                enableNotify(g, charSvcChg!!)
+            } else {
+                enablingSvcChg = false
+                enableNotify(g, charNotify!!)
+            }
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (enablingSvcChg) {
+                enablingSvcChg = false
+                charNotify?.let { enableNotify(g, it) }
+                return
+            }
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                updateState("已连接就绪 (MTU=$currentMtu)", true, currentMtu)
+                keepaliveTick = 0
+                ioHandler.removeCallbacks(keepaliveTask)
+                ioHandler.postDelayed(keepaliveTask, 200)
+            }
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            ioHandler.removeCallbacks(txWatchdog)
+            txInFlight.set(false)
+            drainTxQueue()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                ch.value?.let { onNotifyBytes(it) }
+            }
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            onNotifyBytes(value)
+        }
+    }
+
+    private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+        g.setCharacteristicNotification(ch, true)
+        val cccd = ch.getDescriptor(UUID_CCCD) ?: return
+        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(cccd, value)
+        } else {
+            @Suppress("DEPRECATION")
+            cccd.value = value
+            @Suppress("DEPRECATION")
+            g.writeDescriptor(cccd)
+        }
+    }
+
+    fun sendVotBox(valid: Boolean, cx: Float, cy: Float, w: Float, h: Float) {
+        if (!isReady) return
+        val tsUs = System.currentTimeMillis() * 1000L
+        val pay = BleDuml.buildVotPayload(tsUs, 720, 1280, valid, cx, cy, w, h)
+        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x23, 0x09, pay)
+    }
+
+    /**
+     * Recenter gimbal WITHOUT changing its current work mode:
+     * 0x04/0x4C payload: byte[0] = current workMode (from 0x04/0x05), byte[1] = 0x01 (enable return center).
+     */
+    fun sendReturnCenter() {
+        if (!isReady) return
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x4C, byteArrayOf(workMode.toByte(), 0x01)
+        )
+    }
+
+    /**
+     * Switch gimbal work mode via 0x04/0x4C:
+     *   0 = 俯仰锁定/自由, 1 = FPV, 2 = 跟随 (verified in HCI log)
+     */
+    fun setWorkMode(mode: Int) {
+        if (!isReady) return
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x4C, byteArrayOf(mode.coerceIn(0, 2).toByte(), 0x00)
+        )
+    }
+
+    /**
+     * Trigger gimbal auto-calibration via 0x04/0x08 (verified in HCI log, empty payload -> ACK 00).
+     */
+    fun startAutoCalibration() {
+        if (!isReady) return
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x08, ByteArray(0)
+        )
+    }
+
+    /**
+     * Turn gimbal motors on/off (sleep/wake) via 0x04/0x0D.
+     */
+    fun setMotorPower(enabled: Boolean) {
+        if (!isReady) return
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x0D, byteArrayOf(if (enabled) 0x01 else 0x00)
+        )
+    }
+
+    /**
+     * Set gimbal follow speed via 0x04/0x0F (param 0x82):
+     *   0 = Slow (0x01), 1 = Medium (0x02), 2 = Fast (0x03)
+     */
+    fun setFollowSpeed(levelIndex: Int) {
+        if (!isReady) return
+        val v = (levelIndex.coerceIn(0, 2) + 1).toByte()
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x0F, byteArrayOf(0x82.toByte(), 0x01, v)
+        )
+    }
+
+    /**
+     * Set gimbal joystick speed via 0x04/0x0F (param 0x43):
+     *   0 = Slow (0x54=84), 1 = Medium (0xA8=168), 2 = Fast (0xFC=252)
+     */
+    fun setJoystickSpeed(levelIndex: Int) {
+        if (!isReady) return
+        val v = when (levelIndex.coerceIn(0, 2)) {
+            0 -> 0x54.toByte()
+            1 -> 0xA8.toByte()
+            else -> 0xFC.toByte()
+        }
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x0F, byteArrayOf(0x43.toByte(), 0x01, v)
+        )
+    }
+
+    fun sendFrame(sender: Int, receiver: Int, cmdType: Int, cmdSet: Int, cmdId: Int, payload: ByteArray) {
+        if (!isReady || gatt == null || charWrite == null) return
+        val seq = seqGen.getAndIncrement() and 0xFFFF
+        val raw = BleDuml.Frame(sender, receiver, seq, cmdType, cmdSet, cmdId, payload).encode()
+        if (txQueue.size > 64) txQueue.poll()
+        txQueue.offer(raw)
+        ioHandler.post { drainTxQueue() }
+    }
+
+    private fun drainTxQueue() {
+        val g = gatt ?: return
+        val ch = charWrite ?: return
+        if (!isReady) return
+        if (!txInFlight.compareAndSet(false, true)) return
+        val raw = txQueue.poll()
+        if (raw == null) {
+            txInFlight.set(false)
+            return
+        }
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(ch, raw, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
+                BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            @Suppress("DEPRECATION")
+            ch.value = raw
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(ch)
+        }
+        if (ok) {
+            ioHandler.postDelayed(txWatchdog, 50)
+        } else {
+            txInFlight.set(false)
+            ioHandler.postDelayed({ drainTxQueue() }, 10)
+        }
+    }
+
+    private fun onNotifyBytes(chunk: ByteArray) {
+        ioHandler.post {
+            if (rxLen + chunk.size > rxBuf.size) rxLen = 0
+            System.arraycopy(chunk, 0, rxBuf, rxLen, chunk.size)
+            rxLen += chunk.size
+            parseRxBuffer()
+        }
+    }
+
+    private fun parseRxBuffer() {
+        var i = 0
+        while (i + 4 <= rxLen) {
+            if ((rxBuf[i].toInt() and 0xFF) != BleDuml.MAGIC) { i++; continue }
+            val ln = rxBuf[i + 1].toInt() and 0xFF
+            if (ln < BleDuml.HEADER_LEN + 2) { i++; continue }
+            if (BleDuml.crc8(rxBuf, i, 3) != (rxBuf[i + 3].toInt() and 0xFF)) { i++; continue }
+            if (i + ln > rxLen) break
+            val c16 = (rxBuf[i + ln - 2].toInt() and 0xFF) or ((rxBuf[i + ln - 1].toInt() and 0xFF) shl 8)
+            if (BleDuml.crc16(rxBuf, i, ln - 2) != c16) { i++; continue }
+
+            val cmdSet = rxBuf[i + 9].toInt() and 0xFF
+            val cmdId = rxBuf[i + 10].toInt() and 0xFF
+            if (cmdSet == 0x04 && cmdId == 0x05) {
+                val payload = rxBuf.copyOfRange(i + BleDuml.HEADER_LEN, i + ln - 2)
+                BleDuml.decodeAttitude0405(payload)?.let { att ->
+                    yaw = att.yaw
+                    pitch = att.pitch
+                    roll = att.roll
+                    workMode = att.workMode
+                    hasAttitude = true
+                    listeners.forEach { it.onAttitude(yaw, pitch, roll, workMode) }
+                }
+            }
+            i += ln
+        }
+        if (i > 0) {
+            val rem = rxLen - i
+            if (rem > 0) System.arraycopy(rxBuf, i, rxBuf, 0, rem)
+            rxLen = rem
+        }
+    }
+}
