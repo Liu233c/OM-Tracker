@@ -33,27 +33,34 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Decode release keystore
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         shell: bash
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${{ runner.temp }}/release.jks"
-          echo "KEYSTORE_FILE=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
+            echo "KEYSTORE_FILE=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Build signed Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleRelease --no-daemon
 
       - name: Prepare release artifact
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
-          VERSION_TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            VERSION_TAG="${{ inputs.tag || 'snapshot' }}"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION_TAG="$GITHUB_REF_NAME"
+          else
+            VERSION_TAG="${INPUT_TAG:-snapshot}"
           fi
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/OM-Tracker-${VERSION_TAG}.apk"
