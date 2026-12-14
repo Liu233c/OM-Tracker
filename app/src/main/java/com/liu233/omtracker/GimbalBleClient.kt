@@ -24,6 +24,11 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean)
         fun onStateChanged(state: String, ready: Boolean, mtu: Int)
         fun onAttitude(yaw: Float, pitch: Float, roll: Float, mode: Int)
+        fun onBattery(percent: Int, voltageMv: Int, tempC: Float) {}
+        fun onGimbalParamsSynced(
+            followSpeed: Int, joystickSpeed: Int, joyDirMode: Int,
+            invertH: Boolean, invertV: Boolean, spinShot: Boolean, firmware: String
+        ) {}
         fun onCalibrationUpdate(
             active: Boolean, progress: Int, statusText: String, finished: Boolean, success: Boolean
         ) {}
@@ -71,6 +76,16 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     @Volatile var roll: Float = -90f; private set
     @Volatile var workMode: Int = 2; private set
     @Volatile var hasAttitude: Boolean = false; private set
+    @Volatile var batteryPercent: Int = -1; private set
+    @Volatile var batteryVoltageMv: Int = 0; private set
+    @Volatile var batteryTempC: Float = 0f; private set
+    @Volatile var firmwareVersion: String = ""; private set
+    @Volatile var followSpeedLevel: Int = 2; private set
+    @Volatile var joystickSpeedLevel: Int = 2; private set
+    @Volatile var joystickDirMode: Int = 1; private set      // 0=水平/竖直, 1=自由
+    @Volatile var joystickInvertH: Boolean = false; private set
+    @Volatile var joystickInvertV: Boolean = false; private set
+    @Volatile var spinShotEnabled: Boolean = false; private set
 
     private val seqGen = AtomicInteger(1)
     private val txQueue = ConcurrentLinkedQueue<ByteArray>()
@@ -130,6 +145,8 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
                 sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
                 sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x50, byteArrayOf(0x01, 0x04, 0x05))
+                // Poll SpinShot param (0x22) at 1 Hz so physical M-button mode switches sync to UI immediately
+                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22))
             }
             ioHandler.postDelayed(this, 500)
         }
@@ -139,6 +156,13 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         if (!listeners.contains(l)) listeners.add(l)
         l.onStateChanged(currentState, isReady, currentMtu)
         if (hasAttitude) l.onAttitude(yaw, pitch, roll, workMode)
+        if (batteryPercent >= 0) l.onBattery(batteryPercent, batteryVoltageMv, batteryTempC)
+        if (isReady) {
+            l.onGimbalParamsSynced(
+                followSpeedLevel, joystickSpeedLevel, joystickDirMode,
+                joystickInvertH, joystickInvertV, spinShotEnabled, firmwareVersion
+            )
+        }
     }
 
     fun removeListener(l: Listener) {
@@ -369,6 +393,7 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 keepaliveTick = 0
                 ioHandler.removeCallbacks(keepaliveTask)
                 ioHandler.postDelayed(keepaliveTask, 200)
+                requestInitialSync()
             }
         }
 
@@ -436,14 +461,88 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     }
 
     /**
-     * Switch gimbal work mode via 0x04/0x4C:
-     *   0 = 俯仰锁定/自由, 1 = FPV, 2 = 跟随 (verified in HCI log)
+     * Read back real gimbal settings & firmware version right after BLE link becomes ready.
+     */
+    fun requestInitialSync() {
+        if (!isReady) return
+        ioHandler.postDelayed({
+            if (!isReady) return@postDelayed
+            // Firmware version (0x00/0x4F)
+            sendFrame(
+                BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_REQ,
+                0x00, 0x4F, byteArrayOf(0x04, 0x00, 0x00, 0x00, 0x00, -1, -1, -1, -1)
+            )
+            // Read follow speed (0x82), joystick speed (0x43), SpinShot (0x22)
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x82.toByte()))
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x43.toByte()))
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22.toByte()))
+            // Batch read joystick direction (0x01), vertical invert (0x02), horizontal invert (0x03)
+            sendFrame(
+                BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+                0x04, 0x50, byteArrayOf(0x01, 0x01, 0x02, 0x03, 0x04, 0x05)
+            )
+        }, 350L)
+    }
+
+    /**
+     * Switch gimbal work mode:
+     *   0 = 俯仰锁定, 1 = FPV, 2 = 云台跟随, 3 = 旋转拍摄 (SpinShot: FPV + 0x04/0x0F param 0x22=0x28)
      */
     fun setWorkMode(mode: Int) {
         if (!isReady) return
+        if (mode == 3) {
+            spinShotEnabled = true
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x4C, byteArrayOf(0x01, 0x00))
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x28))
+        } else {
+            spinShotEnabled = false
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x00))
+            sendFrame(
+                BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+                0x04, 0x4C, byteArrayOf(mode.coerceIn(0, 2).toByte(), 0x00)
+            )
+        }
+    }
+
+    /**
+     * Horizontal roll fine-tuning via 0x04/0x07 (verified in HCI log):
+     *   delta0p1Deg = -1 (0xFF 0x00) -> -0.1 deg left; +1 (0x01 0x00) -> +0.1 deg right.
+     */
+    fun fineTuneRoll(delta0p1Deg: Int) {
+        if (!isReady) return
+        val b = delta0p1Deg.coerceIn(-10, 10).toByte()
+        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x07, byteArrayOf(b, 0x00))
+    }
+
+    /**
+     * Set joystick axis inversion via 0x04/0x50 (verified in HCI log):
+     *   id 0x03 = horizontal invert, id 0x02 = vertical invert.
+     */
+    fun setJoystickInvert(invertH: Boolean, invertV: Boolean) {
+        if (!isReady) return
+        joystickInvertH = invertH
+        joystickInvertV = invertV
         sendFrame(
             BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
-            0x04, 0x4C, byteArrayOf(mode.coerceIn(0, 2).toByte(), 0x00)
+            0x04, 0x50, byteArrayOf(0x00, 0x03, 0x01, if (invertH) 0x01 else 0x00)
+        )
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x50, byteArrayOf(0x00, 0x02, 0x01, if (invertV) 0x01 else 0x00)
+        )
+    }
+
+    /**
+     * Set joystick control direction via 0x04/0x50 id=0x01 (verified in HCI log):
+     *   0 = 水平/竖直, 1 = 自由.
+     */
+    fun setJoystickControlDirection(mode: Int) {
+        if (!isReady) return
+        val m = mode.coerceIn(0, 1)
+        joystickDirMode = m
+        sendFrame(
+            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            0x04, 0x50, byteArrayOf(0x00, 0x01, 0x01, m.toByte())
         )
     }
 
@@ -570,9 +669,10 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             val cmdType = rxBuf[i + 8].toInt() and 0xFF
             val cmdSet = rxBuf[i + 9].toInt() and 0xFF
             val cmdId = rxBuf[i + 10].toInt() and 0xFF
+            val payStart = i + BleDuml.HEADER_LEN
+            val payLen = ln - BleDuml.HEADER_LEN - 2
             if (cmdSet == 0x04 && cmdId == 0x08 && (cmdType and 0x80) != 0 && calibActive) {
-                val payLen = ln - BleDuml.HEADER_LEN - 2
-                val errCode = if (payLen > 0) (rxBuf[i + BleDuml.HEADER_LEN].toInt() and 0xFF) else 0
+                val errCode = if (payLen > 0) (rxBuf[payStart].toInt() and 0xFF) else 0
                 if (errCode == 0) {
                     calibAckReceived = true
                     calibLastProg = maxOf(calibLastProg, 8)
@@ -585,13 +685,74 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                         finished = true, success = false
                     )
                 }
+            } else if (cmdSet == 0x05 && cmdId == 0x06 && payLen >= 34) {
+                // Battery telemetry (verified in HCI log): byte[0]=percent, u16[16..17]=mV, u16[32..33]=0.1K
+                val pct = rxBuf[payStart].toInt() and 0xFF
+                val mv = (rxBuf[payStart + 16].toInt() and 0xFF) or ((rxBuf[payStart + 17].toInt() and 0xFF) shl 8)
+                val tempK10 = (rxBuf[payStart + 32].toInt() and 0xFF) or ((rxBuf[payStart + 33].toInt() and 0xFF) shl 8)
+                if (pct in 0..100) {
+                    batteryPercent = pct
+                    batteryVoltageMv = mv
+                    batteryTempC = if (tempK10 in 2200..3800) (tempK10 / 10f - 273.15f) else batteryTempC
+                    listeners.forEach { it.onBattery(batteryPercent, batteryVoltageMv, batteryTempC) }
+                }
+            } else if (cmdSet == 0x00 && cmdId == 0x4F && (cmdType and 0x80) != 0 && payLen >= 13) {
+                // Gimbal firmware version ASCII (offset 9..)
+                val rawVer = String(rxBuf, payStart + 9, payLen - 9, Charsets.US_ASCII)
+                    .trim { it <= ' ' || it == '\u0000' }
+                if (rawVer.length >= 5 && rawVer.all { it.isDigit() || it == '.' }) {
+                    firmwareVersion = rawVer
+                    notifyParamsSynced()
+                }
+            } else if (cmdSet == 0x04 && cmdId == 0x10 && (cmdType and 0x80) != 0 && payLen >= 4 && rxBuf[payStart].toInt() == 0) {
+                val pid = rxBuf[payStart + 1].toInt() and 0xFF
+                val v = rxBuf[payStart + 3].toInt() and 0xFF
+                var changed = false
+                when (pid) {
+                    0x82 -> if (v in 1..3) { followSpeedLevel = v - 1; changed = true }
+                    0x43 -> {
+                        joystickSpeedLevel = when {
+                            v <= 0x6E -> 0
+                            v <= 0xD2 -> 1
+                            else -> 2
+                        }
+                        changed = true
+                    }
+                    0x22 -> { spinShotEnabled = (v == 0x28); changed = true }
+                }
+                if (changed) notifyParamsSynced()
+            } else if (cmdSet == 0x04 && cmdId == 0x50 && (cmdType and 0x80) != 0 && payLen >= 4 && rxBuf[payStart].toInt() == 0) {
+                var p = payStart + 1
+                val pEnd = payStart + payLen
+                var changed = false
+                while (p + 2 < pEnd) {
+                    val id = rxBuf[p].toInt() and 0xFF
+                    val tLen = rxBuf[p + 1].toInt() and 0xFF
+                    if (tLen <= 0 || p + 2 + tLen > pEnd) break
+                    val v = rxBuf[p + 2].toInt() and 0xFF
+                    when (id) {
+                        0x01 -> { joystickDirMode = v.coerceIn(0, 1); changed = true }
+                        0x02 -> { joystickInvertV = (v != 0); changed = true }
+                        0x03 -> { joystickInvertH = (v != 0); changed = true }
+                    }
+                    p += 2 + tLen
+                }
+                if (changed) notifyParamsSynced()
             } else if (cmdSet == 0x04 && cmdId == 0x05) {
-                val payload = rxBuf.copyOfRange(i + BleDuml.HEADER_LEN, i + ln - 2)
+                val payload = rxBuf.copyOfRange(payStart, payStart + payLen)
                 BleDuml.decodeAttitude0405(payload)?.let { att ->
                     yaw = att.yaw
                     pitch = att.pitch
                     roll = att.roll
+                    val modeChanged = (workMode != att.workMode)
                     workMode = att.workMode
+                    if (workMode != 1 && spinShotEnabled) {
+                        spinShotEnabled = false
+                        notifyParamsSynced()
+                    } else if (modeChanged && workMode == 1) {
+                        // Entering mode 1 via physical M-button: immediately check if SpinShot (0x22) is active
+                        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22))
+                    }
                     hasAttitude = true
                     listeners.forEach { it.onAttitude(yaw, pitch, roll, workMode) }
                     if (calibActive) {
@@ -605,6 +766,15 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             val rem = rxLen - i
             if (rem > 0) System.arraycopy(rxBuf, i, rxBuf, 0, rem)
             rxLen = rem
+        }
+    }
+
+    private fun notifyParamsSynced() {
+        listeners.forEach {
+            it.onGimbalParamsSynced(
+                followSpeedLevel, joystickSpeedLevel, joystickDirMode,
+                joystickInvertH, joystickInvertV, spinShotEnabled, firmwareVersion
+            )
         }
     }
 

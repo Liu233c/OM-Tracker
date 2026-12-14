@@ -1407,7 +1407,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         if (nowNs - lastHudUpdateNs >= 200_000_000L) {
             lastHudUpdateNs = nowNs
             val bleStr = if (ble.isReady) {
-                String.format(Locale.US, "Y%+.0f P%+.0f M%d", ble.yaw, ble.pitch, ble.workMode)
+                val batStr = if (ble.batteryPercent >= 0) " ${ble.batteryPercent}%" else ""
+                String.format(Locale.US, "Y%+.0f P%+.0f M%d%s", ble.yaw, ble.pitch, ble.workMode, batStr)
             } else {
                 "BLE断"
             }

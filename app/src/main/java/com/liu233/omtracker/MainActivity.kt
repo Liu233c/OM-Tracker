@@ -84,6 +84,14 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var pitchVal by mutableFloatStateOf(0f)
     private var rollVal by mutableFloatStateOf(-90f)
     private var gimbalMode by mutableIntStateOf(2)
+    private var spinShotEnabled by mutableStateOf(false)
+    private var batteryPct by mutableIntStateOf(-1)
+    private var batteryMv by mutableIntStateOf(0)
+    private var batteryTempC by mutableFloatStateOf(0f)
+    private var gimbalFirmware by mutableStateOf("")
+    private var joystickInvertIndex by mutableIntStateOf(0) // 0=关闭, 1=水平反向, 2=垂直反向, 3=全部反向
+    private var joystickDirIndex by mutableIntStateOf(1)    // 0=水平/竖直, 1=自由
+    private var rollFineTuneSteps by mutableIntStateOf(0)
 
     private var overlayGranted by mutableStateOf(false)
     private var usageGranted by mutableStateOf(false)
@@ -193,9 +201,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         super.onDestroy()
     }
 
-    private fun modeLabel(mode: Int): String = when (mode) {
-        0 -> "云台锁定"
-        1 -> "FPV"
+    private fun modeLabel(mode: Int): String = when {
+        spinShotEnabled -> "旋转拍摄"
+        mode == 0 -> "俯仰锁定"
+        mode == 1 -> "FPV"
         else -> "云台跟随"
     }
 
@@ -589,7 +598,25 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     modifier = Modifier.fillMaxWidth(),
                     insideMargin = PaddingValues(horizontal = 18.dp, vertical = 16.dp)
                 ) {
-                    InfoRow("云台设备", if (bleReady) "$bleDeviceName ($bleDeviceAddr)" else "未连接")
+                    InfoRow(
+                        "云台设备",
+                        if (bleReady) {
+                            val fw = if (gimbalFirmware.isNotEmpty()) " · v$gimbalFirmware" else ""
+                            "$bleDeviceName ($bleDeviceAddr)$fw"
+                        } else {
+                            "未连接"
+                        }
+                    )
+                    if (bleReady && batteryPct >= 0) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        InfoRow(
+                            "云台电池",
+                            String.format(
+                                Locale.US, "%d%%  ·  %.2fV  ·  %.1f°C",
+                                batteryPct, batteryMv / 1000f, batteryTempC
+                            )
+                        )
+                    }
                     Spacer(modifier = Modifier.height(14.dp))
                     InfoRow(
                         "实时姿态",
@@ -639,7 +666,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     @Composable
     private fun GimbalTab(innerPadding: PaddingValues, scrollBehavior: ScrollBehavior) {
         val speedOptions = listOf("慢", "中", "快")
-        val modeOptions = listOf("云台锁定 (0x00)", "FPV (0x01)", "云台跟随 (0x02)")
+        val modeOptions = listOf("俯仰锁定", "FPV", "云台跟随", "旋转拍摄 (SpinShot)")
+        val invertOptions = listOf("关闭", "水平反向", "垂直反向", "全部反向")
+        val joyDirOptions = listOf("水平/竖直", "自由")
+        val effectiveModeIdx = if (spinShotEnabled) 3 else gimbalMode.coerceIn(0, 2)
 
         LazyColumn(
             modifier = Modifier
@@ -657,12 +687,18 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperDropdown(
                         title = "工作模式",
-                        summary = "通过 0x04/0x4C 切换云台工作模式",
+                        summary = "切换云台工作模式（支持旋转拍摄 SpinShot）",
                         items = modeOptions,
-                        selectedIndex = gimbalMode.coerceIn(0, 2),
+                        selectedIndex = effectiveModeIdx,
                         onSelectedIndexChange = { idx ->
                             if (!requireBle()) return@SuperDropdown
-                            gimbalMode = idx
+                            if (idx == 3) {
+                                spinShotEnabled = true
+                                gimbalMode = 1
+                            } else {
+                                spinShotEnabled = false
+                                gimbalMode = idx
+                            }
                             ble.setWorkMode(idx)
                         }
                     )
@@ -675,6 +711,84 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             Toast.makeText(this@MainActivity, "已发送回中指令", Toast.LENGTH_SHORT).show()
                         }
                     )
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(12.dp))
+                SmallTitle(text = "摇杆与水平调校")
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                ) {
+                    SuperDropdown(
+                        title = "摇杆方向反转",
+                        summary = "控制云台物理摇杆的水平 / 垂直转向方向",
+                        items = invertOptions,
+                        selectedIndex = joystickInvertIndex.coerceIn(0, 3),
+                        onSelectedIndexChange = { idx ->
+                            if (!requireBle()) return@SuperDropdown
+                            joystickInvertIndex = idx
+                            val invH = (idx == 1 || idx == 3)
+                            val invV = (idx == 2 || idx == 3)
+                            ble.setJoystickInvert(invH, invV)
+                        }
+                    )
+                    SuperDropdown(
+                        title = "摇杆控制方向",
+                        summary = "切换摇杆支持斜向自由移动或仅限水平/竖直",
+                        items = joyDirOptions,
+                        selectedIndex = joystickDirIndex.coerceIn(0, 1),
+                        onSelectedIndexChange = { idx ->
+                            if (!requireBle()) return@SuperDropdown
+                            joystickDirIndex = idx
+                            ble.setJoystickControlDirection(idx)
+                        }
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "水平微调",
+                                fontSize = MiuixTheme.textStyles.headline1.fontSize,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (rollFineTuneSteps == 0) {
+                                    "按 ±0.1° 微调地平线水平"
+                                } else {
+                                    String.format(Locale.US, "本次微调累计 %+.1f°", rollFineTuneSteps * 0.1f)
+                                },
+                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                text = "-0.1°",
+                                onClick = {
+                                    if (!requireBle()) return@TextButton
+                                    ble.fineTuneRoll(-1)
+                                    rollFineTuneSteps--
+                                }
+                            )
+                            TextButton(
+                                text = "+0.1°",
+                                onClick = {
+                                    if (!requireBle()) return@TextButton
+                                    ble.fineTuneRoll(1)
+                                    rollFineTuneSteps++
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1202,6 +1316,36 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             pitchVal = pitch
             rollVal = roll
             gimbalMode = mode
+            if (mode != 1 && spinShotEnabled) {
+                spinShotEnabled = false
+            }
+        }
+    }
+
+    override fun onBattery(percent: Int, voltageMv: Int, tempC: Float) {
+        runOnUiThread {
+            batteryPct = percent
+            batteryMv = voltageMv
+            batteryTempC = tempC
+        }
+    }
+
+    override fun onGimbalParamsSynced(
+        followSpeed: Int, joystickSpeed: Int, joyDirMode: Int,
+        invertH: Boolean, invertV: Boolean, spinShot: Boolean, firmware: String
+    ) {
+        runOnUiThread {
+            followSpeedIndex = followSpeed.coerceIn(0, 2)
+            joystickSpeedIndex = joystickSpeed.coerceIn(0, 2)
+            joystickDirIndex = joyDirMode.coerceIn(0, 1)
+            joystickInvertIndex = when {
+                invertH && invertV -> 3
+                invertV -> 2
+                invertH -> 1
+                else -> 0
+            }
+            spinShotEnabled = spinShot
+            if (firmware.isNotEmpty()) gimbalFirmware = firmware
         }
     }
 
