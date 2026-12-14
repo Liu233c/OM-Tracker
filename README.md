@@ -33,22 +33,24 @@ OM Tracker 以悬浮层的方式工作在系统相机之上：你可以继续使
 
 OM Tracker 由三条并行流水线组成，全程在手机端侧离线运行：
 
-### 1. 零拷贝 GPU 取景帧提取
-- 通过 `MediaProjection` 将屏幕画面直接输出到 OpenGL ES 离屏 `SurfaceTexture`，避免每帧在 CPU 侧拷贝整屏像素。
-- 在 GLSL 片元着色器内直接完成取景区域裁切、降采样，并在送入视觉模型前实时擦除叠加在画面上的绿色追踪框像素，防止追踪器“锁死自己的 UI 框”。
-- 结合系统前台应用检测，在离开系统相机时自动停止追踪并收起悬浮层，降低后台开销。
+### 1. 零拷贝 GPU 取景帧提取与预处理
+- 通过 `MediaProjection` 会话复用（无需每次回相机重复弹窗）将屏幕画面直接输出到 OpenGL ES 3.0 离屏 `SurfaceTexture`，配合双 PBO 异步回读与 ARM64 NEON JNI 零拷贝张量转换，避免每帧整屏 CPU 拷贝。
+- 在 GLSL 片元着色器内直接完成取景区域裁切、降采样，并实时擦除叠加在画面上的绿色追踪框以及系统相机自带的白/黄对焦框细线，防止追踪器发生自锁定或误锁。
+- 结合系统前台应用检测与可配置的顶部状态条（HUD），离开系统相机时自动停止追踪并收起悬浮层，降低后台开销。
 
-### 2. 双线程端侧视觉追踪与语义重检
-- **高频主追踪线程**：基于 ONNX Runtime 运行 `VitTrack` / `NanoTrack v3` 单目标追踪器（配合 `XNNPACK` 加速），在保证 15~20 ms 级延迟的同时稳定锁定任意框选目标，并对尺度突增与框体抖动做双频滤波约束。
-- **异步重检线程**：目标短暂遮挡或出画后，由独立后台线程运行 `YOLOv8n`（通过 `NNAPI FP16` 调度至 NPU/GPU）与轻量化 `MobileNetV3` 语义特征比对，在目标重回视野后自动重新接管，避免阻塞主追踪节拍。
+### 2. 双线程端侧视觉追踪、语义重检与温控保护
+- **高频主追踪线程**：内置 `VitTrack`、`FEAR-XS`、`NanoTrack v3` 单目标追踪引擎，默认运行 INT8 量化模型（ONNX Runtime + XNNPACK），并支持手动开启 **NCNN Vulkan FP16** GPU 硬件推理；配合 One-Euro 低延迟滤波、云台 IMU 惯性前馈与动态模板安全内区门控，兼顾 60 fps 流畅度与长跟拍抗漂移。
+- **异步重检线程**：目标短暂遮挡或出画后，由独立后台线程结合消失前速度方向优先探针、416×416 INT8 `YOLO11n` 检测与轻量化 `MobileNetV3` 深度语义特征比对，在目标重回视野后自动重新接管。
+- **智能温控保护**：监听系统 `PowerManager` 热状态，平时满帧运行，仅在机身接近过热时平滑降拍并拉长后台辅助间隔，降温后自动恢复全速。
 
 ### 3. BLE 私有协议直连与云台闭环控制
-- 通过 Android BLE GATT 直连云台通信特征，解析云台实时上传的姿态四元数与工作模式状态，自动适配横竖屏夹持方向与坐标轴映射。
-- 追踪过程中以约 30 Hz 频率向云台推送归一化目标框误差，叠加死区控制、起步缓入斜坡与响应增益调节，避免云台急启急停；同时支持工作模式切换、保持模式回中、跟随/摇杆速度调节、自动校准与电机休眠唤醒。
+- 通过 Android BLE GATT 直连云台通信特征（支持启动与断链自动重连），实时解析姿态四元数、工作模式与电池电量/温度遥测，自动适配横竖屏夹持方向与坐标轴映射。
+- 追踪过程中以约 45 Hz 频率推送带速度前馈的归一化目标框误差，叠加死区、起步缓入斜坡与响应增益调节；支持 4 种云台模式（俯仰锁定 / 云台跟随 / FPV / 旋转拍摄）、保持模式回中、水平微调、跟随/摇杆速度与反向设置、自动校准及电机休眠唤醒。
+- 可选无障碍手柄按键映射：支持云台物理拍摄键触发系统相机快门/录像、切换键翻转前后镜头，以及追踪中**同时按下录制键 + 切换键**一键停止追踪。
 
 ## 构建说明
 
-- 构建环境：JDK 17、Android SDK (`compileSdk 36`, `minSdk 29`, `arm64-v8a`)。
+- 构建环境：JDK 17、Android SDK (`compileSdk 36`, `minSdk 29`, `arm64-v8a`)、Android NDK 与 CMake（首次构建会自动下载并缓存 `ncnn` Android Vulkan 动态库）。
 - 本地构建：
   ```bash
   ./gradlew :app:assembleRelease
@@ -65,8 +67,10 @@ OM Tracker 由三条并行流水线组成，全程在手机端侧离线运行：
 
 - [Miuix](https://github.com/compose-miuix-ui/miuix) — 本应用界面基于 Miuix（Compose Multiplatform UI 组件库）构建
 - [ONNX Runtime](https://github.com/microsoft/onnxruntime) — 端侧模型推理与 XNNPACK / NNAPI 硬件加速
+- [ncnn](https://github.com/Tencent/ncnn) — 可选 Vulkan FP16 GPU 端侧推理引擎
 - [OpenCV Zoo](https://github.com/opencv/opencv_zoo) — VitTrack / NanoTrack 轻量化视觉追踪模型
-- [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) — 目标检测重检模型（AGPL-3.0）
+- [FEARTracker](https://github.com/PinataFarms/FEARTracker) — FEAR-XS 轻量级纯 CNN 追踪模型
+- [Ultralytics YOLO11](https://github.com/ultralytics/ultralytics) — 目标检测与重检模型（AGPL-3.0）
 
 ## 开源协议与免责声明
 
