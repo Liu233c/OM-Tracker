@@ -68,14 +68,15 @@ fun signingProp(envKey: String, propKey: String): String? =
 
 android {
     namespace = "com.liu233.omtracker"
-    compileSdk = 36
+    compileSdk = 37
+    compileSdkMinor = 0
 
     defaultConfig {
         applicationId = "com.liu233.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.3.2"
+        versionCode = 12
+        versionName = "1.3.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -171,5 +172,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.navigationevent:navigationevent-compose:1.0.2")
     implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")
+    implementation("top.yukonga.miuix.kmp:miuix-blur-android:0.9.3")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
 }

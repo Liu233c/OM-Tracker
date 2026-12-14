@@ -34,6 +34,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
@@ -42,10 +43,12 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,6 +60,11 @@ import top.yukonga.miuix.kmp.extra.SuperArrow
 import top.yukonga.miuix.kmp.extra.SuperDialog
 import top.yukonga.miuix.kmp.extra.SuperDropdown
 import top.yukonga.miuix.kmp.extra.SuperSwitch
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
@@ -230,16 +238,46 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             }
         }
 
+        val blurSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val surfaceBg = MiuixTheme.colorScheme.surface
+        val backdrop = if (blurSupported) {
+            rememberLayerBackdrop {
+                drawRect(surfaceBg)
+                drawContent()
+            }
+        } else null
+        val barBlurColors = if (blurSupported) {
+            BlurDefaults.blurColors(
+                blendColors = listOf(
+                    BlendColorEntry(color = surfaceBg.copy(alpha = if (isDark) 0.72f else 0.76f))
+                )
+            )
+        } else null
+        val barModifier = if (backdrop != null && barBlurColors != null) {
+            Modifier.textureBlur(
+                backdrop = backdrop,
+                shape = RectangleShape,
+                blurRadius = BlurDefaults.BlurRadius,
+                colors = barBlurColors
+            )
+        } else Modifier
+        val barColor = if (backdrop != null) Color.Transparent else surfaceBg
+
         Box(modifier = Modifier.fillMaxSize()) {
             Scaffold(
             topBar = {
                 TopAppBar(
                     title = tabTitles[currentTab],
-                    scrollBehavior = scrollBehavior
+                    scrollBehavior = scrollBehavior,
+                    color = barColor,
+                    modifier = barModifier
                 )
             },
             bottomBar = {
-                NavigationBar {
+                NavigationBar(
+                    color = barColor,
+                    modifier = barModifier
+                ) {
                     NavigationBarItem(
                         selected = currentTab == 0,
                         onClick = { currentTab = 0 },
@@ -269,6 +307,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         ) { innerPadding ->
             AnimatedContent(
                 targetState = currentTab,
+                modifier = if (backdrop != null) {
+                    Modifier.fillMaxSize().layerBackdrop(backdrop)
+                } else {
+                    Modifier.fillMaxSize()
+                },
                 transitionSpec = {
                     val forward = targetState > initialState
                     val slideIn = slideInHorizontally(
@@ -299,49 +342,59 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     ble.stopScan()
                 }
             ) {
+                val maxListHeight = LocalConfiguration.current.screenHeightDp.dp * 0.45f
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (lastDeviceAddr.isNotEmpty() && !bleReady) {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                showScanDialog = false
-                                ble.stopScan()
-                                if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
-                                    Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = maxListHeight),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (lastDeviceAddr.isNotEmpty() && !bleReady) {
+                            item(key = "quick_reconnect") {
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        showScanDialog = false
+                                        ble.stopScan()
+                                        if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
+                                            Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                                ) {
+                                    Text(
+                                        text = "快捷重连：${lastDeviceName.ifEmpty { "上次云台" }}",
+                                        fontSize = MiuixTheme.textStyles.body1.fontSize,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = lastDeviceAddr,
+                                        fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                    )
                                 }
-                            },
-                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-                        ) {
-                            Text(
-                                text = "快捷重连：${lastDeviceName.ifEmpty { "上次云台" }}",
-                                fontSize = MiuixTheme.textStyles.body1.fontSize,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = lastDeviceAddr,
-                                fontSize = MiuixTheme.textStyles.body2.fontSize,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                            )
+                            }
                         }
-                    }
-                    scannedDevices.take(8).forEach { item ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                showScanDialog = false
-                                ble.connect(item.device)
-                            },
-                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-                        ) {
-                            Text(
-                                text = "${if (item.hasFff0) "★[FFF0] " else ""}${item.name} (${item.rssi} dBm)",
-                                fontSize = MiuixTheme.textStyles.body1.fontSize
-                            )
-                            Text(
-                                text = item.device.address,
-                                fontSize = MiuixTheme.textStyles.body2.fontSize,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                            )
+                        items(scannedDevices, key = { it.device.address }) { item ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    showScanDialog = false
+                                    ble.connect(item.device)
+                                },
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                            ) {
+                                Text(
+                                    text = "${if (item.hasFff0) "★[FFF0] " else ""}${item.name} (${item.rssi} dBm)",
+                                    fontSize = MiuixTheme.textStyles.body1.fontSize
+                                )
+                                Text(
+                                    text = item.device.address,
+                                    fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -428,9 +481,13 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                start = 12.dp,
+                end = 12.dp,
+                top = innerPadding.calculateTopPadding() + 8.dp,
+                bottom = innerPadding.calculateBottomPadding() + 16.dp
+            ),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // 1. Hero Status Banner Card (like InstallerX green status card with right-bottom decorative check)
@@ -686,9 +743,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
-                .padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 24.dp)
+                .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                top = innerPadding.calculateTopPadding(),
+                bottom = innerPadding.calculateBottomPadding() + 24.dp
+            )
         ) {
             item {
                 SmallTitle(text = "姿态与模式")
@@ -912,9 +971,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
-                .padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 24.dp)
+                .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                top = innerPadding.calculateTopPadding(),
+                bottom = innerPadding.calculateBottomPadding() + 24.dp
+            )
         ) {
             item {
                 SmallTitle(text = "场景预设")
@@ -1011,9 +1072,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .nestedScroll(scrollBehavior.nestedScrollConnection)
-                .padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 24.dp)
+                .nestedScroll(scrollBehavior.nestedScrollConnection),
+            contentPadding = PaddingValues(
+                top = innerPadding.calculateTopPadding(),
+                bottom = innerPadding.calculateBottomPadding() + 24.dp
+            )
         ) {
             item {
                 SmallTitle(text = "系统权限")
@@ -1160,7 +1223,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         summary = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         onClick = {
                             startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Liu233c/OM-Tracker"))
+                                Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Liu233c/OM-Tracker/releases"))
                             )
                         }
                     )
