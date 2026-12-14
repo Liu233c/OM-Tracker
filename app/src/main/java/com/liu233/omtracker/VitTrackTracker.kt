@@ -61,7 +61,8 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
+    private val ncnnVulkan: NcnnVulkanRunner?
+    private val session: OrtSession?
     private val sessionLock = Any()
     private val hanning = FloatArray(GRID_N)
 
@@ -110,9 +111,19 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     override val name: String = "VitTrack"
 
     init {
-        val (s, tag) = OrtBackendHelper.createSession(ctx, "vittrack.onnx", useNpu)
-        session = s
-        backendTag = tag
+        val vk = if (useNpu) {
+            NcnnVulkanRunner.tryLoadVulkan(ctx, "vittrack.ncnn.param", "vittrack.ncnn.bin", threads = 3)
+        } else null
+        if (vk != null) {
+            ncnnVulkan = vk
+            session = null
+            backendTag = "VK"
+        } else {
+            ncnnVulkan = null
+            val (s, tag) = OrtBackendHelper.createSession(ctx, "vittrack.onnx", useNpu)
+            session = s
+            backendTag = tag
+        }
         val h1d = FloatArray(GRID) { i ->
             (0.5 - 0.5 * cos(2.0 * PI * (i + 1) / (GRID + 1))).toFloat()
         }
@@ -321,15 +332,24 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         return runCatching {
             tplBuf.rewind()
             xBuf.rewind()
-            OnnxTensor.createTensor(env, tplBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { zT ->
-                OnnxTensor.createTensor(env, xBuf, longArrayOf(1, 3, X_SIZE.toLong(), X_SIZE.toLong())).use { xT ->
-                    session.run(mapOf("template" to zT, "search" to xT)).use { res ->
-                        // Zero-GC direct FloatBuffer reads
-                        (res[0] as OnnxTensor).floatBuffer.get(out1Arr)
-                        (res[1] as OnnxTensor).floatBuffer.get(out2Arr)
-                        (res[2] as OnnxTensor).floatBuffer.get(out3Arr)
+            val vk = ncnnVulkan
+            if (vk != null) {
+                if (!vk.runVitTrack(tplBuf, xBuf, out1Arr, out2Arr, out3Arr)) return@runCatching null
+            } else {
+                val s = session ?: return@runCatching null
+                OnnxTensor.createTensor(env, tplBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { zT ->
+                    OnnxTensor.createTensor(env, xBuf, longArrayOf(1, 3, X_SIZE.toLong(), X_SIZE.toLong())).use { xT ->
+                        s.run(mapOf("template" to zT, "search" to xT)).use { res ->
+                            // Zero-GC direct FloatBuffer reads
+                            (res[0] as OnnxTensor).floatBuffer.get(out1Arr)
+                            (res[1] as OnnxTensor).floatBuffer.get(out2Arr)
+                            (res[2] as OnnxTensor).floatBuffer.get(out3Arr)
+                        }
+                    }
+                }
+            }
 
-                        // Extract Top-3 non-overlapping local peaks (Chebyshev dist >= 3 cells)
+            // Extract Top-3 non-overlapping local peaks (Chebyshev dist >= 3 cells)
                         var peakCount = 0
                         for (k in 0 until 3) {
                             var bestW = -1e9f
@@ -423,9 +443,6 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
                             RectF(newCx - newW * 0.5f, newCy - newH * 0.5f, newCx + newW * 0.5f, newCy + newH * 0.5f),
                             effectiveScore, 0f, peakMargin
                         )
-                    }
-                }
-            }
         }.getOrNull()
     }
 
@@ -534,7 +551,8 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     override fun close() {
         synchronized(sessionLock) {
-            runCatching { session.close() }
+            runCatching { ncnnVulkan?.close() }
+            runCatching { session?.close() }
         }
     }
 }

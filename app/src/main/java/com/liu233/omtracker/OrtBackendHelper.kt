@@ -86,7 +86,7 @@ object OrtBackendHelper {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             runCatching { addXnnpack(mapOf("intra_op_num_threads" to threadsStr)) }
         }
-        Log.i(TAG, "Loaded $assetName on XNNPACK")
-        return env.createSession(modelPath, cpuOpts) to "XNN"
+        Log.i(TAG, "Loaded $assetName on XNNPACK INT8")
+        return env.createSession(modelPath, cpuOpts) to "I8"
     }
 }

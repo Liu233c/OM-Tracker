@@ -44,7 +44,8 @@ class FearTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession
+    private val ncnnVulkan: NcnnVulkanRunner?
+    private val session: OrtSession?
     private val sessionLock = Any()
 
     private val hanning = FloatArray(GRID_N)
@@ -97,9 +98,19 @@ class FearTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     override val name: String = "FEAR-XS"
 
     init {
-        val (s, tag) = OrtBackendHelper.createSession(ctx, "fear_xs.onnx", useNpu, isCnnModel = true)
-        session = s
-        backendTag = tag
+        val vk = if (useNpu) {
+            NcnnVulkanRunner.tryLoadVulkan(ctx, "fear_xs.ncnn.param", "fear_xs.ncnn.bin", threads = 3)
+        } else null
+        if (vk != null) {
+            ncnnVulkan = vk
+            session = null
+            backendTag = "VK"
+        } else {
+            ncnnVulkan = null
+            val (s, tag) = OrtBackendHelper.createSession(ctx, "fear_xs.onnx", useNpu, isCnnModel = true)
+            session = s
+            backendTag = tag
+        }
 
         // np.hanning(16): 0.5 - 0.5 * cos(2*pi*i / 15)
         val h1d = FloatArray(GRID) { i ->
@@ -295,13 +306,22 @@ class FearTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         return runCatching {
             tplBuf.rewind()
             xBuf.rewind()
-            OnnxTensor.createTensor(env, tplBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { zT ->
-                OnnxTensor.createTensor(env, xBuf, longArrayOf(1, 3, X_SIZE.toLong(), X_SIZE.toLong())).use { xT ->
-                    session.run(mapOf("template" to zT, "search" to xT)).use { res ->
-                        (res[0] as OnnxTensor).floatBuffer.get(bboxArr)
-                        (res[1] as OnnxTensor).floatBuffer.get(clsArr)
+            val vk = ncnnVulkan
+            if (vk != null) {
+                if (!vk.runFear(tplBuf, xBuf, bboxArr, clsArr)) return@runCatching null
+            } else {
+                val s = session ?: return@runCatching null
+                OnnxTensor.createTensor(env, tplBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { zT ->
+                    OnnxTensor.createTensor(env, xBuf, longArrayOf(1, 3, X_SIZE.toLong(), X_SIZE.toLong())).use { xT ->
+                        s.run(mapOf("template" to zT, "search" to xT)).use { res ->
+                            (res[0] as OnnxTensor).floatBuffer.get(bboxArr)
+                            (res[1] as OnnxTensor).floatBuffer.get(clsArr)
+                        }
+                    }
+                }
+            }
 
-                        val wScale = cropW / X_SIZE
+            val wScale = cropW / X_SIZE
                         val hScale = cropH / X_SIZE
                         val prevW256 = max(4f, refBw / wScale)
                         val prevH256 = max(4f, refBh / hScale)
@@ -410,9 +430,6 @@ class FearTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
                             RectF(newCx - newW * 0.5f, newCy - newH * 0.5f, newCx + newW * 0.5f, newCy + newH * 0.5f),
                             effScore, 0f, peakMargin
                         )
-                    }
-                }
-            }
         }.getOrNull()
     }
 
@@ -528,7 +545,8 @@ class FearTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     override fun close() {
         synchronized(sessionLock) {
-            runCatching { session.close() }
+            runCatching { ncnnVulkan?.close() }
+            runCatching { session?.close() }
         }
     }
 }

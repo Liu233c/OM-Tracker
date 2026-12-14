@@ -1,9 +1,58 @@
+import java.net.URL
 import java.util.Properties
+import java.util.zip.ZipInputStream
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val ncnnVersion = "20261020"
+val ncnnRootDir = rootProject.file(".ncnn-vulkan/$ncnnVersion-shared")
+val ncnnJniLibsDir = layout.buildDirectory.dir("generated/ncnnJniLibs")
+
+val ensureNcnnVulkan by tasks.registering {
+    val marker = File(ncnnRootDir, "arm64-v8a/lib/cmake/ncnn/ncnnConfig.cmake")
+    val jniOut = ncnnJniLibsDir.get().asFile
+    outputs.file(marker)
+    outputs.dir(jniOut)
+    doLast {
+        if (!marker.exists()) {
+            ncnnRootDir.mkdirs()
+            val url = URL("https://github.com/Tencent/ncnn/releases/download/$ncnnVersion/ncnn-$ncnnVersion-android-vulkan-shared.zip")
+            logger.lifecycle("Downloading ncnn-$ncnnVersion-android-vulkan-shared.zip ...")
+            val tmpZip = File(ncnnRootDir.parentFile, "ncnn-$ncnnVersion-android-vulkan-shared.zip")
+            url.openStream().use { input -> tmpZip.outputStream().use { input.copyTo(it) } }
+            ZipInputStream(tmpZip.inputStream().buffered()).use { zis ->
+                var entry = zis.nextEntry
+                val prefix = "ncnn-$ncnnVersion-android-vulkan-shared/"
+                while (entry != null) {
+                    val rel = entry.name.removePrefix(prefix)
+                    if (rel.startsWith("arm64-v8a/")) {
+                        val outFile = File(ncnnRootDir, rel)
+                        if (entry.isDirectory) {
+                            outFile.mkdirs()
+                        } else {
+                            outFile.parentFile?.mkdirs()
+                            outFile.outputStream().use { zis.copyTo(it) }
+                        }
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            tmpZip.delete()
+        }
+        val armOut = File(jniOut, "arm64-v8a").apply { mkdirs() }
+        File(ncnnRootDir, "arm64-v8a/lib").listFiles { f -> f.isFile && f.name.endsWith(".so") }
+            ?.forEach { so -> so.copyTo(File(armOut, so.name), overwrite = true) }
+    }
+}
+
+tasks.configureEach {
+    if (name.startsWith("configureCMake") || name.startsWith("merge") && name.contains("JniLib") || name == "preBuild") {
+        dependsOn(ensureNcnnVulkan)
+    }
 }
 
 val keystoreProperties = Properties().apply {
@@ -25,8 +74,8 @@ android {
         applicationId = "com.liu233.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.2.4"
+        versionCode = 9
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -34,7 +83,10 @@ android {
 
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
+                arguments += listOf(
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                    "-DNCNN_ROOT=${ncnnRootDir.absolutePath.replace("\\", "/")}"
+                )
             }
         }
     }
@@ -42,6 +94,12 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(ncnnJniLibsDir)
         }
     }
 

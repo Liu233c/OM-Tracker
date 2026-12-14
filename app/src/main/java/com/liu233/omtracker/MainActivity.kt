@@ -975,8 +975,8 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     SuperSwitch(
                         checked = useNpu,
                         onCheckedChange = { useNpu = it; savePrefs() },
-                        title = "NPU / GPU 硬件加速 (NNAPI FP16)",
-                        summary = "通过系统 NNAPI HAL 调用骁龙 NPU/GPU 推理，降低 CPU 负载"
+                        title = "GPU 硬件加速 (Vulkan FP16)",
+                        summary = "优先通过 Vulkan GPU 推理主追踪模型，降低 CPU 负载与发热；不支持时自动回退 INT8 CPU"
                     )
                     SuperSwitch(
                         checked = useDeepReId,

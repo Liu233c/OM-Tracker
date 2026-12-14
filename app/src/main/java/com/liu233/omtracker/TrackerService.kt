@@ -29,6 +29,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.provider.MediaStore
 import android.util.DisplayMetrics
@@ -86,6 +87,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private val uiHandler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private lateinit var ble: GimbalBleClient
+    private var powerManager: PowerManager? = null
+    @Volatile private var thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE
+    private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
+        thermalStatus = status
+    }
     private lateinit var visionThread: HandlerThread
     private lateinit var visionHandler: Handler
     private lateinit var redetectThread: HandlerThread
@@ -231,6 +237,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         ble = GimbalBleClient.get(this)
         ble.addListener(this)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        powerManager = getSystemService(POWER_SERVICE) as? PowerManager
+        runCatching {
+            thermalStatus = powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+            powerManager?.addThermalStatusListener(thermalListener)
+        }
         visionThread = HandlerThread("VisionTrack", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         visionHandler = Handler(visionThread.looper)
         redetectThread = HandlerThread("ReDetectWorker", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
@@ -1179,8 +1190,14 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             imuRateDegPerSec = 0f
         }
 
-        // Adaptive 30 / 60 fps pacing: boost to 60 fps on even gentle movement (>6%/s), 30 fps only when truly still
+        // Smart thermal protection + adaptive 30/60 fps pacing:
+        // Runs unrestricted (60 fps) when cool/warm; only steps down smoothly at SEVERE/CRITICAL thermal status
+        // and auto-recovers as soon as device cools down.
+        val thermalSevere = thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        val thermalCritical = thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL
         if (recordEcoMode && (nowNs - lastTrackFrameNs < 44_000_000L)) return
+        if (thermalCritical && (nowNs - lastTrackFrameNs < 48_000_000L)) return
+        if (thermalSevere && (nowNs - lastTrackFrameNs < 32_000_000L)) return
         val normSpeed = kotlin.math.hypot(velCapX.toDouble(), velCapY.toDouble()).toFloat() / max(1f, vfCapRect.width())
         val isFastMotion = (normSpeed > 0.06f) || (imuRateDegPerSec > 8f) || (lostFrames > 0) || (goodFramesCount < 15)
         if (isFastMotion) {
@@ -1281,7 +1298,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             anchorAppSim = latestAnchorAppSim,
             predDx = predDx,
             predDy = predDy,
-            allowPboPipeline = !inSlow30Fps && !recordEcoMode
+            allowPboPipeline = !inSlow30Fps && !recordEcoMode && !thermalSevere
         ) ?: return
         if (!trackingActive || trackingSessionId != mySession) return
 
@@ -1336,10 +1353,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lastGoodCapCx = curCx
             lastGoodCapCy = curCy
 
-            val needYolo = (isYoloAssisted(modelType) && initYoloClassId >= 0 && (goodFramesCount % 12 == 0))
+            val yoloStep = if (thermalSevere) 24 else 12
+            val needYolo = !thermalCritical && (isYoloAssisted(modelType) && initYoloClassId >= 0 && (goodFramesCount % yoloStep == 0))
             val needAnchorCheck = (goodFramesCount % 12 == 0)
             val needApp = (res.score >= 0.78f && (goodFramesCount % 18 == 0))
-            val needReId = (useDeepReId && res.score >= 0.80f && (goodFramesCount % 36 == 0))
+            val needReId = !thermalCritical && (useDeepReId && res.score >= 0.80f && (goodFramesCount % 36 == 0))
             if ((needYolo || needAnchorCheck || needApp || needReId) && redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
                 val curAsyncBox = capToAsync(res.box, snap)
@@ -1473,9 +1491,10 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                         "BLE断"
                     }
                     val glTag = if (gpu.isGles3) "GL3" else "GL2"
+                    val thTag = if (thermalSevere) " 温控" else ""
                     String.format(
-                        Locale.US, "%s[%s+%s] %.1fms %.0ffps · %.0f%% · %s",
-                        modelShortLabel(modelType), glTag, activeBackendTag, res.inferMs, currentFps, res.score * 100f, bleStr
+                        Locale.US, "%s[%s+%s] %.1fms %.0ffps%s · %.0f%% · %s",
+                        modelShortLabel(modelType), glTag, activeBackendTag, res.inferMs, currentFps, thTag, res.score * 100f, bleStr
                     )
                 }
             }
@@ -1683,6 +1702,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     override fun onDestroy() {
         isProjectionActive = false
+        runCatching { powerManager?.removeThermalStatusListener(thermalListener) }
         ble.removeListener(this)
         uiHandler.removeCallbacks(fgMonitorTask)
         trackingSessionId++
