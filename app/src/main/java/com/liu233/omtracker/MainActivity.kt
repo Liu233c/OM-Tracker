@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var joystickSpeedIndex by mutableIntStateOf(2) // 0=慢, 1=中, 2=快
     private var trackSpeedIndex by mutableIntStateOf(2)    // 0=柔和, 1=标准, 2=灵敏
     private var hudModeIndex by mutableIntStateOf(0)       // 0=精简, 1=详细, 2=隐藏
-    private var useNpu by mutableStateOf(true)
+    private var useNpu by mutableStateOf(false)
     private var useDeepReId by mutableStateOf(true)
     private var recordEcoMode by mutableStateOf(false)
     private var adaptiveFps by mutableStateOf(false)
@@ -1200,7 +1200,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         trackSpeedIndex = sp.getInt("track_speed", 2).coerceIn(0, 2)
         followSpeedIndex = sp.getInt("follow_speed", 2).coerceIn(0, 2)
         joystickSpeedIndex = sp.getInt("joystick_speed", 2).coerceIn(0, 2)
-        useNpu = sp.getBoolean("use_npu", true)
+        useNpu = sp.getBoolean("use_vulkan_gpu", false)
         useDeepReId = sp.getBoolean("use_deep_reid", true)
         recordEcoMode = sp.getBoolean("record_eco_v2", false)
         adaptiveFps = sp.getBoolean("adaptive_fps_v2", false)
@@ -1217,7 +1217,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             .putInt("track_speed", trackSpeedIndex)
             .putInt("follow_speed", followSpeedIndex)
             .putInt("joystick_speed", joystickSpeedIndex)
-            .putBoolean("use_npu", useNpu)
+            .putBoolean("use_vulkan_gpu", useNpu)
             .putBoolean("use_deep_reid", useDeepReId)
             .putBoolean("record_eco_v2", recordEcoMode)
             .putBoolean("adaptive_fps_v2", adaptiveFps)

@@ -9,8 +9,11 @@ import java.nio.FloatBuffer
  */
 object NativePreproc {
     val isNativeLoaded: Boolean = runCatching {
+        runCatching { System.loadLibrary("ncnn") }
         System.loadLibrary("ompreproc")
         true
+    }.onFailure {
+        android.util.Log.e("OMTrackerNCNN", "Failed to load native library: ${it.message}", it)
     }.getOrDefault(false)
 
     @JvmStatic

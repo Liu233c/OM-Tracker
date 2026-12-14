@@ -7,5 +7,6 @@
 -keep class com.liu233.omtracker.TrackerService { *; }
 -keep class com.liu233.omtracker.GimbalKeyAccessibilityService { *; }
 -keep class com.liu233.omtracker.NativePreproc { *; }
+-keep class com.liu233.omtracker.NcnnVulkanRunner { *; }
 -dontwarn top.yukonga.miuix.**
 -dontwarn androidx.navigationevent.**

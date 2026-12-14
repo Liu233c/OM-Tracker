@@ -144,7 +144,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     @Volatile private var modelType = "fear_yolo" // "fear_yolo", "fear", "person" (YOLO11+Vit), "vit", "nano"
     @Volatile private var trackSpeedLevel = 2  // 0=柔和, 1=标准, 2=灵敏
     @Volatile private var scenePreset = 2      // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
-    @Volatile private var useNpu = true
+    @Volatile private var useNpu = false
     @Volatile private var useDeepReId = true
     @Volatile private var recordEcoMode = false
     @Volatile private var adaptiveFps = false
@@ -406,7 +406,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         intent.getStringExtra(EXTRA_MODEL_TYPE)?.let { modelType = it }
         trackSpeedLevel = intent.getIntExtra(EXTRA_TRACK_SPEED, 2).coerceIn(0, 2)
         scenePreset = intent.getIntExtra(EXTRA_SCENE_PRESET, 2).coerceIn(0, 3)
-        useNpu = intent.getBooleanExtra(EXTRA_USE_NPU, true)
+        useNpu = intent.getBooleanExtra(EXTRA_USE_NPU, false)
         useDeepReId = intent.getBooleanExtra(EXTRA_USE_DEEP_REID, true)
         recordEcoMode = intent.getBooleanExtra(EXTRA_RECORD_ECO, false)
         adaptiveFps = intent.getBooleanExtra(EXTRA_ADAPTIVE_FPS, false)
