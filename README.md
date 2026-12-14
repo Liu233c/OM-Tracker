@@ -17,7 +17,7 @@ OM Tracker 以悬浮层的方式工作在系统相机之上：你可以继续使
 <table>
   <tr>
     <th align="center" width="25%">系统相机悬浮追踪</th>
-    <th align="center" width="25%">主页状态总览</th>
+    <th align="center" width="25%">状态总览</th>
     <th align="center" width="25%">智能追踪设置</th>
     <th align="center" width="25%">云台控制</th>
   </tr>

@@ -57,11 +57,6 @@ import top.yukonga.miuix.kmp.extra.SuperArrow
 import top.yukonga.miuix.kmp.extra.SuperDialog
 import top.yukonga.miuix.kmp.extra.SuperDropdown
 import top.yukonga.miuix.kmp.extra.SuperSwitch
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.GridView
-import top.yukonga.miuix.kmp.icon.extended.Scan
-import top.yukonga.miuix.kmp.icon.extended.Settings as MiuixSettingsIcon
-import top.yukonga.miuix.kmp.icon.extended.Tune
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
@@ -219,6 +214,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
 
         // Block hardware/gesture Back during gimbal calibration
         BackHandler(enabled = isCalibrating) {}
+        // Return to Status tab first when pressing Back on other tabs; exit app on Status tab
+        BackHandler(enabled = !isCalibrating && currentTab != 0) {
+            currentTab = 0
+        }
 
         // Safety timeout guard (25s) in case gimbal never emits completion telemetry
         LaunchedEffect(isCalibrating) {
@@ -244,25 +243,25 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     NavigationBarItem(
                         selected = currentTab == 0,
                         onClick = { currentTab = 0 },
-                        icon = MiuixIcons.Regular.GridView,
-                        label = "主页"
+                        icon = NavIcons.Status,
+                        label = "状态"
                     )
                     NavigationBarItem(
                         selected = currentTab == 1,
                         onClick = { currentTab = 1 },
-                        icon = MiuixIcons.Regular.Tune,
+                        icon = NavIcons.Gimbal,
                         label = "云台"
                     )
                     NavigationBarItem(
                         selected = currentTab == 2,
                         onClick = { currentTab = 2 },
-                        icon = MiuixIcons.Regular.Scan,
-                        label = "追踪"
+                        icon = NavIcons.Follow,
+                        label = "跟随"
                     )
                     NavigationBarItem(
                         selected = currentTab == 3,
                         onClick = { currentTab = 3 },
-                        icon = MiuixIcons.Regular.MiuixSettingsIcon,
+                        icon = NavIcons.Settings,
                         label = "设置"
                     )
                 }
@@ -416,11 +415,15 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private fun HomeTab(innerPadding: PaddingValues, scrollBehavior: ScrollBehavior, isDark: Boolean) {
         val heroBg = when {
             bleReady && isDark -> Color(0xFF1A3321)
-            bleReady && !isDark -> Color(0xFFE3F5E8)
+            bleReady && !isDark -> Color(0xFFE4F9E6)
             !bleReady && isDark -> Color(0xFF2B241A)
             else -> Color(0xFFFFF3E0)
         }
-        val heroAccent = if (bleReady) Color(0xFF4CAF50) else Color(0xFFFF9800)
+        val heroAccent = when {
+            bleReady && isDark -> Color(0xFF5BC964)
+            bleReady && !isDark -> Color(0xFF6ACF73)
+            else -> Color(0xFFFF9800)
+        }
 
         LazyColumn(
             modifier = Modifier
@@ -443,40 +446,40 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             .heightIn(min = 128.dp)
                             .clipToBounds()
                     ) {
-                        // Decorative large checkmark/ring on bottom-right
+                        // Decorative large checkmark/ring tucked into bottom-right corner (matching reference)
                         Canvas(
                             modifier = Modifier
-                                .size(116.dp)
+                                .size(124.dp)
                                 .align(Alignment.BottomEnd)
-                                .offset(x = 18.dp, y = 18.dp)
+                                .offset(x = 22.dp, y = 26.dp)
                         ) {
-                            val strokeW = 10.dp.toPx()
+                            val strokeW = 11.dp.toPx()
                             drawCircle(
-                                color = heroAccent.copy(alpha = 0.75f),
+                                color = heroAccent,
                                 radius = size.minDimension * 0.44f,
                                 style = Stroke(width = strokeW)
                             )
                             if (bleReady) {
                                 val p = Path().apply {
-                                    moveTo(size.width * 0.28f, size.height * 0.50f)
-                                    lineTo(size.width * 0.45f, size.height * 0.66f)
-                                    lineTo(size.width * 0.74f, size.height * 0.35f)
+                                    moveTo(size.width * 0.27f, size.height * 0.51f)
+                                    lineTo(size.width * 0.44f, size.height * 0.67f)
+                                    lineTo(size.width * 0.74f, size.height * 0.36f)
                                 }
                                 drawPath(
                                     path = p,
-                                    color = heroAccent.copy(alpha = 0.85f),
+                                    color = heroAccent,
                                     style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
                                 )
                             } else {
                                 drawLine(
-                                    color = heroAccent.copy(alpha = 0.8f),
+                                    color = heroAccent.copy(alpha = 0.85f),
                                     start = Offset(size.width * 0.50f, size.height * 0.28f),
                                     end = Offset(size.width * 0.50f, size.height * 0.56f),
                                     strokeWidth = strokeW,
                                     cap = StrokeCap.Round
                                 )
                                 drawCircle(
-                                    color = heroAccent.copy(alpha = 0.8f),
+                                    color = heroAccent.copy(alpha = 0.85f),
                                     radius = strokeW * 0.55f,
                                     center = Offset(size.width * 0.50f, size.height * 0.70f)
                                 )
@@ -712,7 +715,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperArrow(
                         title = "云台回中",
-                        summary = "保持当前工作模式，云台平滑归位居中",
+                        summary = "保持当前模式归位居中",
                         onClick = {
                             if (!requireBle()) return@SuperArrow
                             ble.sendReturnCenter()
@@ -732,7 +735,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperDropdown(
                         title = "摇杆方向反转",
-                        summary = "控制云台物理摇杆的水平 / 垂直转向方向",
+                        summary = "反转物理摇杆的水平或垂直方向",
                         items = invertOptions,
                         selectedIndex = joystickInvertIndex.coerceIn(0, 3),
                         onSelectedIndexChange = { idx ->
@@ -745,7 +748,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperDropdown(
                         title = "摇杆控制方向",
-                        summary = "切换摇杆支持斜向自由移动或仅限水平/竖直",
+                        summary = "自由斜向移动或仅限水平/竖直",
                         items = joyDirOptions,
                         selectedIndex = joystickDirIndex.coerceIn(0, 1),
                         onSelectedIndexChange = { idx ->
@@ -827,7 +830,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperDropdown(
                         title = "云台跟随速度",
-                        summary = "调节机身跟随转向的快慢 (参数 0x82)",
+                        summary = "调节云台跟随转向的快慢",
                         items = speedOptions,
                         selectedIndex = followSpeedIndex,
                         onSelectedIndexChange = { idx ->
@@ -838,7 +841,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperDropdown(
                         title = "云台摇杆速度",
-                        summary = "调节机身物理摇杆的转向速度 (参数 0x43)",
+                        summary = "调节物理摇杆的转向速度",
                         items = speedOptions,
                         selectedIndex = joystickSpeedIndex,
                         onSelectedIndexChange = { idx ->
@@ -860,7 +863,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperArrow(
                         title = "云台自动校准",
-                        summary = "发送 0x04/0x08 自动校准指令（请将云台平放静置）",
+                        summary = "请将云台平放静置后执行校准",
                         onClick = {
                             if (!requireBle() || isCalibrating) return@SuperArrow
                             calibrationProgress = 0f
@@ -871,7 +874,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperArrow(
                         title = "电机唤醒",
-                        summary = "发送 0x04/0x0D 使能云台电机",
+                        summary = "恢复云台电机供电与稳定",
                         onClick = {
                             if (!requireBle()) return@SuperArrow
                             ble.setMotorPower(true)
@@ -880,7 +883,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperArrow(
                         title = "电机休眠",
-                        summary = "发送 0x04/0x0D 临时关闭云台电机进入待机",
+                        summary = "临时关闭电机进入待机",
                         onClick = {
                             if (!requireBle()) return@SuperArrow
                             ble.setMotorPower(false)
@@ -898,10 +901,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private fun TrackTab(innerPadding: PaddingValues, scrollBehavior: ScrollBehavior) {
         val sceneOptions = listOf("柔和稳拍", "日常人像", "运动敏捷", "精细小目标")
         val sceneSummaries = listOf(
-            "死区 3% · 35 帧缓入，适合慢移静物与开启防抖录像",
-            "死区 2% · 25 帧缓入，适合日常跟拍",
-            "死区 0.6% · 4 帧快启，适合快速移动主体",
-            "死区 1.5% · 紧凑模板与 4×4 精细重检，适合远距小目标"
+            "死区 3% · 缓入防抖，适合慢移与稳拍",
+            "死区 2% · 均衡跟随，适合日常跟拍",
+            "死区 0.6% · 快速响应，适合运动主体",
+            "死区 1.5% · 精细重检，适合远距小目标"
         )
         val modelOptions = listOf("YOLO11 + FEAR", "FEAR-XS", "YOLO11 + Vit", "VitTrack", "NanoTrack v3")
         val trackSpeedOptions = listOf("柔和", "标准", "灵敏")
@@ -956,7 +959,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperDropdown(
                         title = "追踪响应速度",
-                        summary = "调节自动追踪时的云台推框误差增益",
+                        summary = "调节追踪跟随的灵敏度增益",
                         items = trackSpeedOptions,
                         selectedIndex = trackSpeedIndex,
                         onSelectedIndexChange = { idx -> trackSpeedIndex = idx; savePrefs() }
@@ -976,41 +979,25 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         checked = useNpu,
                         onCheckedChange = { useNpu = it; savePrefs() },
                         title = "GPU 硬件加速 (Vulkan FP16)",
-                        summary = "优先通过 Vulkan GPU 推理主追踪模型，降低 CPU 负载与发热；不支持时自动回退 INT8 CPU"
+                        summary = "优先 Vulkan GPU 推理，自动回退 CPU"
                     )
                     SuperSwitch(
                         checked = useDeepReId,
                         onCheckedChange = { useDeepReId = it; savePrefs() },
                         title = "深度语义重检 (MobileNetV3)",
-                        summary = "丢失找回时融合轻量化深度语义特征，抗旋转与光变"
+                        summary = "丢失时融合深度特征找回，抗旋转与光变"
                     )
                     SuperSwitch(
                         checked = adaptiveFps,
                         onCheckedChange = { adaptiveFps = it; savePrefs() },
                         title = "动态节拍 (30/60 fps 自适应)",
-                        summary = "慢速自动降 30 fps 省电降温，高速位移瞬切 60 fps"
+                        summary = "慢移降 30 fps 省电，快移瞬切 60 fps"
                     )
                     SuperSwitch(
                         checked = recordEcoMode,
                         onCheckedChange = { recordEcoMode = it; savePrefs() },
                         title = "4K 录像节能模式",
-                        summary = "追踪节拍降至 22 fps 并优化抓屏带宽，保护长时间 4K60 录像"
-                    )
-                }
-            }
-
-            item {
-                Spacer(modifier = Modifier.height(12.dp))
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp),
-                    onClick = { launchTrackingFlow() }
-                ) {
-                    SuperArrow(
-                        title = "启动悬浮追踪并打开系统相机",
-                        summary = "在系统相机取景框上框选任意物体自动跟随",
-                        onClick = { launchTrackingFlow() }
+                        summary = "降至 22 fps 并降带宽，适合长时 4K60"
                     )
                 }
             }
@@ -1053,7 +1040,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperArrow(
                         title = "使用情况访问权限",
-                        summary = "离开系统相机时自动关闭追踪并隐藏悬浮窗",
+                        summary = "离开系统相机时自动停追并隐藏悬浮窗",
                         endActions = {
                             Text(
                                 text = if (usageGranted) "已开启" else "去开启",
@@ -1067,7 +1054,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     )
                     SuperArrow(
                         title = "手柄按键映射（无障碍）",
-                        summary = "开启后按云台物理拍摄键可直接触发系统相机快门/录像",
+                        summary = "物理键控制快门与切镜头，双键同按停追",
                         endActions = {
                             Text(
                                 text = if (accessibilityGranted) "已开启" else "去开启",
@@ -1094,8 +1081,8 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     SuperDropdown(
                         title = "相机顶部状态条 (HUD)",
                         summary = when (hudModeIndex) {
-                            1 -> "显示后端、推理耗时、置信度与云台姿态详情"
-                            2 -> "完全隐藏顶部状态条，保持取景画面纯净"
+                            1 -> "显示后端、耗时、置信度与云台姿态"
+                            2 -> "隐藏顶部状态条，保持画面纯净"
                             else -> "仅显示引擎、帧率与云台电量"
                         },
                         items = hudOptions,
@@ -1136,7 +1123,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             savePrefs()
                         },
                         title = "自动重连云台",
-                        summary = "启动应用自动连接上次云台，意外断连时自动尝试恢复"
+                        summary = "启动时自动重连，意外断连后自动恢复"
                     )
                     if (bleReady) {
                         SuperArrow(
