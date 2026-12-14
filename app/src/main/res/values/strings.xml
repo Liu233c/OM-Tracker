@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">用于将云台手柄物理拍摄键与切换键映射到系统相机快门和镜头切换按钮</string>
+</resources>

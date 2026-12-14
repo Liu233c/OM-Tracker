@@ -177,31 +177,36 @@ class OverlayView(ctx: Context) : View(ctx) {
         val w = width.toFloat()
         val vfTop = if (viewfinderRect.isEmpty) height * 0.125f else viewfinderRect.top
 
-        // Subtle HUD pill placed inside Xiaomi top black bar (or rotated on side edge in landscape)
-        val tw = hudTextPaint.measureText(hudLine)
-        val padH = dp(10f)
-        val hudH = dp(22f)
-        if (hudRotationDeg == 0f) {
-            val hudBottom = max(dp(58f), vfTop - dp(6f))
-            val hudTop = hudBottom - hudH
-            val hudLeft = max(dp(10f), (w - tw) * 0.5f - padH)
-            hudRect.set(hudLeft, hudTop, min(w - dp(10f), hudLeft + tw + padH * 2), hudBottom)
-            canvas.drawRoundRect(hudRect, dp(11f), dp(11f), hudBgPaint)
-            val fm = hudTextPaint.fontMetrics
-            val textY = hudRect.centerY() - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(hudLine, hudRect.left + padH, textY, hudTextPaint)
-        } else {
-            canvas.save()
-            val cx = if (hudRotationDeg < 0f) w - dp(18f) else dp(18f)
-            val cy = height * 0.44f
-            canvas.translate(cx, cy)
-            canvas.rotate(hudRotationDeg)
-            val halfW = min(height * 0.34f, tw * 0.5f + padH)
-            hudRect.set(-halfW, -hudH * 0.5f, halfW, hudH * 0.5f)
-            canvas.drawRoundRect(hudRect, dp(11f), dp(11f), hudBgPaint)
-            val fm = hudTextPaint.fontMetrics
-            canvas.drawText(hudLine, hudRect.left + padH, -(fm.ascent + fm.descent) * 0.5f, hudTextPaint)
-            canvas.restore()
+        // Subtle HUD pill placed inside top black bar (hidden completely when hudLine is blank)
+        if (hudLine.isNotEmpty()) {
+            val tw = hudTextPaint.measureText(hudLine)
+            val padH = dp(10f)
+            val hudH = dp(22f)
+            if (hudRotationDeg == 0f) {
+                // With SHORT_EDGES cutout mode, OverlayView y=0 is physical top of screen:
+                // 0..7.8% = camera top toolbar icons, 12.5% = 9:16 video top, 15.0% = 3:4 photo top.
+                // Place HUD cleanly in the shared top black bar at 8.6%..11.2%!
+                val hudBottom = (height * 0.112f).coerceAtLeast(dp(64f))
+                val hudTop = hudBottom - hudH
+                val hudLeft = max(dp(10f), (w - tw) * 0.5f - padH)
+                hudRect.set(hudLeft, hudTop, min(w - dp(10f), hudLeft + tw + padH * 2), hudBottom)
+                canvas.drawRoundRect(hudRect, dp(11f), dp(11f), hudBgPaint)
+                val fm = hudTextPaint.fontMetrics
+                val textY = hudRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(hudLine, hudRect.left + padH, textY, hudTextPaint)
+            } else {
+                canvas.save()
+                val cx = if (hudRotationDeg < 0f) w - dp(18f) else dp(18f)
+                val cy = height * 0.44f
+                canvas.translate(cx, cy)
+                canvas.rotate(hudRotationDeg)
+                val halfW = min(height * 0.34f, tw * 0.5f + padH)
+                hudRect.set(-halfW, -hudH * 0.5f, halfW, hudH * 0.5f)
+                canvas.drawRoundRect(hudRect, dp(11f), dp(11f), hudBgPaint)
+                val fm = hudTextPaint.fontMetrics
+                canvas.drawText(hudLine, hudRect.left + padH, -(fm.ascent + fm.descent) * 0.5f, hudTextPaint)
+                canvas.restore()
+            }
         }
 
         // Image 1: Mimo drag-selection white rounded box

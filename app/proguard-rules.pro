@@ -5,6 +5,7 @@
 # Keep Android components & reflection (BluetoothGatt.refresh)
 -keep class com.liu233.omtracker.MainActivity { *; }
 -keep class com.liu233.omtracker.TrackerService { *; }
+-keep class com.liu233.omtracker.GimbalKeyAccessibilityService { *; }
 -keep class com.liu233.omtracker.NativePreproc { *; }
 -dontwarn top.yukonga.miuix.**
 -dontwarn androidx.navigationevent.**

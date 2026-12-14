@@ -45,7 +45,7 @@ class DeepReIdMatcher(ctx: Context, useNpu: Boolean) {
         var tag = "OFF"
         var inName = "pixel_values"
         runCatching {
-            val pair = OrtBackendHelper.createSession(ctx, "mobilenetv3_small_int8.onnx", useNpu, isCnnModel = true)
+            val pair = OrtBackendHelper.createSession(ctx, "mobilenetv3_small_int8.onnx", useNpu, isCnnModel = true, xnnThreads = 2)
             s = pair.first
             tag = pair.second
             inName = pair.first.inputInfo.keys.first()

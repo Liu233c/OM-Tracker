@@ -58,6 +58,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         const val EXTRA_USE_DEEP_REID = "use_deep_reid"
         const val EXTRA_RECORD_ECO    = "record_eco"
         const val EXTRA_ADAPTIVE_FPS  = "adaptive_fps"
+        const val EXTRA_HUD_MODE      = "hud_mode"      // 0=精简, 1=详细, 2=隐藏
 
         @Volatile var isProjectionActive: Boolean = false
             private set
@@ -140,7 +141,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     @Volatile private var useNpu = true
     @Volatile private var useDeepReId = true
     @Volatile private var recordEcoMode = false
-    @Volatile private var adaptiveFps = true
+    @Volatile private var adaptiveFps = false
+    @Volatile private var hudMode = 0 // 0=精简, 1=详细, 2=隐藏
     @Volatile private var axisMode = 0 // 0=自动, 1=竖屏A, 2=竖屏B, 3=横屏A, 4=横屏B
     @Volatile private var detectedAxis = 1 // 1=竖屏A, 2=竖屏B, 3=横屏A, 4=横屏B
     @Volatile private var isLandscapePhysical = false
@@ -320,6 +322,20 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     override fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean) {}
     override fun onStateChanged(state: String, ready: Boolean, mtu: Int) {}
 
+    override fun onHardwareButton(buttonCode: Int) {
+        if (!overlaysVisible) return
+        uiHandler.post {
+            if (!GimbalKeyAccessibilityService.isEnabled) {
+                Toast.makeText(this, "请在 OM Tracker「设置」中开启手柄按键映射（无障碍）", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            when (buttonCode) {
+                0x01 -> GimbalKeyAccessibilityService.triggerShutter(screenW, screenH)
+                0x10 -> GimbalKeyAccessibilityService.triggerSwitchCamera(screenW, screenH)
+            }
+        }
+    }
+
     override fun onAttitude(yaw: Float, pitch: Float, roll: Float, mode: Int) {
         // Hysteresis around ±45° to detect gimbal portrait vs landscape smoothly
         val newLand = if (isLandscapePhysical) {
@@ -382,7 +398,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         useNpu = intent.getBooleanExtra(EXTRA_USE_NPU, true)
         useDeepReId = intent.getBooleanExtra(EXTRA_USE_DEEP_REID, true)
         recordEcoMode = intent.getBooleanExtra(EXTRA_RECORD_ECO, false)
-        adaptiveFps = intent.getBooleanExtra(EXTRA_ADAPTIVE_FPS, true)
+        adaptiveFps = intent.getBooleanExtra(EXTRA_ADAPTIVE_FPS, false)
+        hudMode = intent.getIntExtra(EXTRA_HUD_MODE, 0).coerceIn(0, 2)
 
         // Reuse existing active MediaProjection without re-prompting the system screen-share dialog!
         if (intent.action == ACTION_RESUME_AND_UPDATE && isProjectionActive && mediaProjection != null) {
@@ -393,6 +410,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             if (prevModel != modelType || prevNpu != useNpu || prevReId != useDeepReId || tracker == null) {
                 stopTrackingTarget()
                 loadTrackerAsync(modelType)
+            } else if (!trackingActive) {
+                overlayView?.updateHud(formatIdleHud())
             }
             setOverlaysVisibility(true)
             uiHandler.postDelayed({ launchSystemCamera() }, 80L)
@@ -602,7 +621,12 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         wm.addView(overlayView, overlayParams)
 
         // Camera-native rounded glass pill, centered in bottom black bar
@@ -668,7 +692,9 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         val btnCenter = makePillItem("回中", Color.WHITE, false).apply {
             setOnClickListener {
                 ble.sendReturnCenter()
-                overlayView?.updateHud("云台回中（保持当前模式 M${ble.workMode}）")
+                if (hudMode != 2) {
+                    overlayView?.updateHud(if (hudMode == 0) "云台已回中" else "云台回中（保持当前模式 M${ble.workMode}）")
+                }
             }
         }
         controlBar!!.addView(btnCenter)
@@ -809,7 +835,12 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         selectOverlayView = sv
         updateSelectHighlight(true)
         runCatching { wm.addView(sv, sp) }
@@ -838,8 +869,17 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         else -> "Vit"
     }
 
+    private fun formatIdleHud(): String = when (hudMode) {
+        2 -> ""
+        0 -> {
+            val bat = if (ble.isReady && ble.batteryPercent >= 0) " · ${ble.batteryPercent}%" else ""
+            "${modelShortLabel(modelType)} 就绪$bat"
+        }
+        else -> "${modelShortLabel(modelType)}[$activeBackendTag] 就绪 · ${AXIS_NAMES[axisMode]}"
+    }
+
     private fun loadTrackerAsync(type: String) {
-        overlayView?.updateHud("正在加载 ${modelShortLabel(type)}...")
+        if (hudMode != 2) overlayView?.updateHud("正在加载 ${modelShortLabel(type)}...")
         val npuFlag = useNpu
         val reidFlag = useDeepReId
         // Serialize teardown/reload of worker models on ReDetectWorker so hot-switching NPU/DeepReId always takes effect cleanly
@@ -882,7 +922,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                             activeBackendTag = vt.backendTag
                         }
                     }
-                    overlayView?.updateHud("${modelShortLabel(type)}[$activeBackendTag] 就绪 · 点「框选」锁定目标")
+                    overlayView?.updateHud(formatIdleHud())
                 }.onFailure { e ->
                     overlayView?.updateHud("模型加载失败: ${e.message}")
                 }
@@ -903,7 +943,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         deepReId?.reset()
         dismissSelectOverlay()
         updateStopButtonState(false)
-        overlayView?.updateTracking(null, 0f, "${modelShortLabel(modelType)} 待机 · ${AXIS_NAMES[axisMode]}")
+        overlayView?.updateTracking(null, 0f, formatIdleHud())
         redetectHandler.post {
             redetectPendingBox = null
             redetectHits = 0
@@ -975,12 +1015,19 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         }
 
         var topY = (h * VF_TOP_FRAC).toInt()
-        for (y in (h * 0.06f).toInt()..(h * 0.30f).toInt() step 3) {
-            if (rowAvgLuma(y, topSampleCols) > 14f) { topY = y; break }
+        // Scan strictly between 9:16 Video top (11.5%) and 3:4 Photo top (16.5%) so dark scenes never overshoot
+        for (y in (h * 0.115f).toInt()..(h * 0.165f).toInt() step 2) {
+            if (rowAvgLuma(y, topSampleCols) > 16f && rowAvgLuma(minOf(h - 1, y + 3), topSampleCols) > 16f) {
+                topY = y
+                break
+            }
         }
         var botY = (h * VF_BOTTOM_FRAC).toInt()
-        for (y in (h * 0.94f).toInt() downTo (h * 0.65f).toInt() step 3) {
-            if (rowAvgLuma(y, botSampleCols) > 14f) { botY = y; break }
+        for (y in (h * 0.94f).toInt() downTo (h * 0.65f).toInt() step 2) {
+            if (rowAvgLuma(y, botSampleCols) > 16f && rowAvgLuma(maxOf(0, y - 3), botSampleCols) > 16f) {
+                botY = y
+                break
+            }
         }
         if (botY - topY >= h * 0.45f) {
             val topFrac = topY.toFloat() / h
@@ -1000,7 +1047,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
         val nowNs = System.nanoTime()
 
-        if (!trackingActive && pendingInitScreenBox == null && nowNs - lastRoiDetectNs >= 2_500_000_000L) {
+        if (!trackingActive && pendingInitScreenBox == null && nowNs - lastRoiDetectNs >= 500_000_000L) {
             lastRoiDetectNs = nowNs
             if (redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
@@ -1207,8 +1254,14 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lostFrames++
             if (nowNs - lastHudUpdateNs >= 200_000_000L) {
                 lastHudUpdateNs = nowNs
-                val bleStr = if (ble.isReady) String.format(Locale.US, "Y%+.0f P%+.0f", ble.yaw, ble.pitch) else "BLE断"
-                cachedHud = "${modelShortLabel(modelType)} 寻找目标中... · $bleStr"
+                cachedHud = when (hudMode) {
+                    2 -> ""
+                    0 -> "寻找目标中..."
+                    else -> {
+                        val bleStr = if (ble.isReady) String.format(Locale.US, "Y%+.0f P%+.0f", ble.yaw, ble.pitch) else "BLE断"
+                        "${modelShortLabel(modelType)} 寻找目标中... · $bleStr"
+                    }
+                }
             }
             overlayView?.updateTracking(null, 0f, cachedHud)
             return
@@ -1228,7 +1281,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             anchorAppSim = latestAnchorAppSim,
             predDx = predDx,
             predDy = predDy,
-            allowPboPipeline = false
+            allowPboPipeline = !inSlow30Fps && !recordEcoMode
         ) ?: return
         if (!trackingActive || trackingSessionId != mySession) return
 
@@ -1283,7 +1336,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lastGoodCapCx = curCx
             lastGoodCapCy = curCy
 
-            val needYolo = (isYoloAssisted(modelType) && initYoloClassId >= 0 && (goodFramesCount % 6 == 0))
+            val needYolo = (isYoloAssisted(modelType) && initYoloClassId >= 0 && (goodFramesCount % 12 == 0))
             val needAnchorCheck = (goodFramesCount % 12 == 0)
             val needApp = (res.score >= 0.78f && (goodFramesCount % 18 == 0))
             val needReId = (useDeepReId && res.score >= 0.80f && (goodFramesCount % 36 == 0))
@@ -1406,17 +1459,26 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
         if (nowNs - lastHudUpdateNs >= 200_000_000L) {
             lastHudUpdateNs = nowNs
-            val bleStr = if (ble.isReady) {
-                val batStr = if (ble.batteryPercent >= 0) " ${ble.batteryPercent}%" else ""
-                String.format(Locale.US, "Y%+.0f P%+.0f M%d%s", ble.yaw, ble.pitch, ble.workMode, batStr)
-            } else {
-                "BLE断"
+            cachedHud = when (hudMode) {
+                2 -> ""
+                0 -> {
+                    val batStr = if (ble.isReady && ble.batteryPercent >= 0) " · ${ble.batteryPercent}%" else ""
+                    String.format(Locale.US, "%s · %.0ffps%s", modelShortLabel(modelType), currentFps, batStr)
+                }
+                else -> {
+                    val bleStr = if (ble.isReady) {
+                        val batStr = if (ble.batteryPercent >= 0) " ${ble.batteryPercent}%" else ""
+                        String.format(Locale.US, "Y%+.0f P%+.0f M%d%s", ble.yaw, ble.pitch, ble.workMode, batStr)
+                    } else {
+                        "BLE断"
+                    }
+                    val glTag = if (gpu.isGles3) "GL3" else "GL2"
+                    String.format(
+                        Locale.US, "%s[%s+%s] %.1fms %.0ffps · %.0f%% · %s",
+                        modelShortLabel(modelType), glTag, activeBackendTag, res.inferMs, currentFps, res.score * 100f, bleStr
+                    )
+                }
             }
-            val glTag = if (gpu.isGles3) "GL3" else "GL2"
-            cachedHud = String.format(
-                Locale.US, "%s[%s+%s] %.1fms %.0ffps · %.0f%% · %s",
-                modelShortLabel(modelType), glTag, activeBackendTag, res.inferMs, currentFps, res.score * 100f, bleStr
-            )
         }
 
         val dispCx = vfScreenRect.left + vx * vfW

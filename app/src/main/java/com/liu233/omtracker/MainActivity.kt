@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var rollVal by mutableFloatStateOf(-90f)
     private var gimbalMode by mutableIntStateOf(2)
     private var spinShotEnabled by mutableStateOf(false)
+    private var pitchLocked by mutableStateOf(false)
     private var batteryPct by mutableIntStateOf(-1)
     private var batteryMv by mutableIntStateOf(0)
     private var batteryTempC by mutableFloatStateOf(0f)
@@ -96,15 +97,17 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var overlayGranted by mutableStateOf(false)
     private var usageGranted by mutableStateOf(false)
     private var blePermGranted by mutableStateOf(false)
+    private var accessibilityGranted by mutableStateOf(false)
     private var selectedModelIndex by mutableIntStateOf(2) // 0=YOLO11+FEAR, 1=FEAR-XS, 2=YOLO11+Vit (default), 3=VitTrack, 4=NanoTrack v3
     private var scenePresetIndex by mutableIntStateOf(2)   // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
     private var followSpeedIndex by mutableIntStateOf(2)   // 0=慢, 1=中, 2=快
     private var joystickSpeedIndex by mutableIntStateOf(2) // 0=慢, 1=中, 2=快
     private var trackSpeedIndex by mutableIntStateOf(2)    // 0=柔和, 1=标准, 2=灵敏
+    private var hudModeIndex by mutableIntStateOf(0)       // 0=精简, 1=详细, 2=隐藏
     private var useNpu by mutableStateOf(true)
     private var useDeepReId by mutableStateOf(true)
     private var recordEcoMode by mutableStateOf(false)
-    private var adaptiveFps by mutableStateOf(true)
+    private var adaptiveFps by mutableStateOf(false)
     private var autoReconnect by mutableStateOf(true)
     private var lastDeviceAddr by mutableStateOf("")
     private var lastDeviceName by mutableStateOf("")
@@ -148,6 +151,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 putExtra(TrackerService.EXTRA_USE_DEEP_REID, useDeepReId)
                 putExtra(TrackerService.EXTRA_RECORD_ECO, recordEcoMode)
                 putExtra(TrackerService.EXTRA_ADAPTIVE_FPS, adaptiveFps)
+                putExtra(TrackerService.EXTRA_HUD_MODE, hudModeIndex)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svc)
@@ -202,9 +206,9 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     }
 
     private fun modeLabel(mode: Int): String = when {
-        spinShotEnabled -> "旋转拍摄"
-        mode == 0 -> "俯仰锁定"
+        spinShotEnabled && mode == 1 -> "旋转拍摄"
         mode == 1 -> "FPV"
+        mode == 0 || pitchLocked -> "俯仰锁定"
         else -> "云台跟随"
     }
 
@@ -666,10 +670,15 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     @Composable
     private fun GimbalTab(innerPadding: PaddingValues, scrollBehavior: ScrollBehavior) {
         val speedOptions = listOf("慢", "中", "快")
-        val modeOptions = listOf("俯仰锁定", "FPV", "云台跟随", "旋转拍摄 (SpinShot)")
+        val modeOptions = listOf("俯仰锁定", "FPV", "云台跟随", "旋转拍摄")
         val invertOptions = listOf("关闭", "水平反向", "垂直反向", "全部反向")
         val joyDirOptions = listOf("水平/竖直", "自由")
-        val effectiveModeIdx = if (spinShotEnabled) 3 else gimbalMode.coerceIn(0, 2)
+        val effectiveModeIdx = when {
+            spinShotEnabled && gimbalMode == 1 -> 3
+            gimbalMode == 1 -> 1
+            gimbalMode == 0 || pitchLocked -> 0
+            else -> 2
+        }
 
         LazyColumn(
             modifier = Modifier
@@ -687,17 +696,16 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperDropdown(
                         title = "工作模式",
-                        summary = "切换云台工作模式（支持旋转拍摄 SpinShot）",
+                        summary = "切换云台工作模式",
                         items = modeOptions,
                         selectedIndex = effectiveModeIdx,
                         onSelectedIndexChange = { idx ->
                             if (!requireBle()) return@SuperDropdown
-                            if (idx == 3) {
-                                spinShotEnabled = true
-                                gimbalMode = 1
-                            } else {
-                                spinShotEnabled = false
-                                gimbalMode = idx
+                            when (idx) {
+                                0 -> { spinShotEnabled = false; pitchLocked = true; gimbalMode = 2 }
+                                1 -> { spinShotEnabled = false; gimbalMode = 1 }
+                                3 -> { spinShotEnabled = true; gimbalMode = 1 }
+                                else -> { spinShotEnabled = false; pitchLocked = false; gimbalMode = 2 }
                             }
                             ble.setWorkMode(idx)
                         }
@@ -746,46 +754,63 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             ble.setJoystickControlDirection(idx)
                         }
                     )
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
                                 text = "水平微调",
                                 fontSize = MiuixTheme.textStyles.headline1.fontSize,
                                 fontWeight = FontWeight.Medium
                             )
-                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = if (rollFineTuneSteps == 0) {
-                                    "按 ±0.1° 微调地平线水平"
+                                    "0.0°"
                                 } else {
-                                    String.format(Locale.US, "本次微调累计 %+.1f°", rollFineTuneSteps * 0.1f)
+                                    String.format(Locale.US, "%+.1f°", rollFineTuneSteps * 0.1f)
                                 },
                                 fontSize = MiuixTheme.textStyles.body2.fontSize,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                color = MiuixTheme.colorScheme.onSurfaceVariantActions
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "按 ±0.1° 微调地平线水平",
+                            fontSize = MiuixTheme.textStyles.body2.fontSize,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             TextButton(
-                                text = "-0.1°",
+                                text = "向左  -0.1°",
                                 onClick = {
                                     if (!requireBle()) return@TextButton
                                     ble.fineTuneRoll(-1)
                                     rollFineTuneSteps--
-                                }
+                                },
+                                modifier = Modifier.weight(1f),
+                                minHeight = 42.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                             )
                             TextButton(
-                                text = "+0.1°",
+                                text = "向右  +0.1°",
                                 onClick = {
                                     if (!requireBle()) return@TextButton
                                     ble.fineTuneRoll(1)
                                     rollFineTuneSteps++
-                                }
+                                },
+                                modifier = Modifier.weight(1f),
+                                minHeight = 42.dp,
+                                insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                             )
                         }
                     }
@@ -794,7 +819,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
 
             item {
                 Spacer(modifier = Modifier.height(12.dp))
-                SmallTitle(text = "速度参数 (0x04/0x0F)")
+                SmallTitle(text = "速度参数")
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1040,6 +1065,46 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                         }
                     )
+                    SuperArrow(
+                        title = "手柄按键映射（无障碍）",
+                        summary = "开启后按云台物理拍摄键可直接触发系统相机快门/录像",
+                        endActions = {
+                            Text(
+                                text = if (accessibilityGranted) "已开启" else "去开启",
+                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantActions
+                            )
+                        },
+                        onClick = {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                    )
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(12.dp))
+                SmallTitle(text = "显示设置")
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                ) {
+                    val hudOptions = listOf("精简", "详细", "隐藏")
+                    SuperDropdown(
+                        title = "相机顶部状态条 (HUD)",
+                        summary = when (hudModeIndex) {
+                            1 -> "显示后端、推理耗时、置信度与云台姿态详情"
+                            2 -> "完全隐藏顶部状态条，保持取景画面纯净"
+                            else -> "仅显示引擎、帧率与云台电量"
+                        },
+                        items = hudOptions,
+                        selectedIndex = hudModeIndex.coerceIn(0, 2),
+                        onSelectedIndexChange = { idx ->
+                            hudModeIndex = idx
+                            savePrefs()
+                        }
+                    )
                 }
             }
 
@@ -1137,9 +1202,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         joystickSpeedIndex = sp.getInt("joystick_speed", 2).coerceIn(0, 2)
         useNpu = sp.getBoolean("use_npu", true)
         useDeepReId = sp.getBoolean("use_deep_reid", true)
-        recordEcoMode = sp.getBoolean("record_eco", false)
-        adaptiveFps = sp.getBoolean("adaptive_fps", true)
+        recordEcoMode = sp.getBoolean("record_eco_v2", false)
+        adaptiveFps = sp.getBoolean("adaptive_fps_v2", false)
         autoReconnect = sp.getBoolean("auto_reconnect", true)
+        hudModeIndex = sp.getInt("hud_mode", 0).coerceIn(0, 2)
         lastDeviceAddr = sp.getString("last_dev_addr", "") ?: ""
         lastDeviceName = sp.getString("last_dev_name", "") ?: ""
     }
@@ -1153,9 +1219,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             .putInt("joystick_speed", joystickSpeedIndex)
             .putBoolean("use_npu", useNpu)
             .putBoolean("use_deep_reid", useDeepReId)
-            .putBoolean("record_eco", recordEcoMode)
-            .putBoolean("adaptive_fps", adaptiveFps)
+            .putBoolean("record_eco_v2", recordEcoMode)
+            .putBoolean("adaptive_fps_v2", adaptiveFps)
             .putBoolean("auto_reconnect", autoReconnect)
+            .putInt("hud_mode", hudModeIndex)
             .putString("last_dev_addr", lastDeviceAddr)
             .putString("last_dev_name", lastDeviceName)
             .apply()
@@ -1205,6 +1272,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 putExtra(TrackerService.EXTRA_USE_DEEP_REID, useDeepReId)
                 putExtra(TrackerService.EXTRA_RECORD_ECO, recordEcoMode)
                 putExtra(TrackerService.EXTRA_ADAPTIVE_FPS, adaptiveFps)
+                putExtra(TrackerService.EXTRA_HUD_MODE, hudModeIndex)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svc)
@@ -1227,6 +1295,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         overlayGranted = Settings.canDrawOverlays(this)
         usageGranted = hasUsageAccess()
         blePermGranted = hasBleScanPermissions()
+        accessibilityGranted = GimbalKeyAccessibilityService.isEnabled
     }
 
     private fun hasUsageAccess(): Boolean {
@@ -1332,7 +1401,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
 
     override fun onGimbalParamsSynced(
         followSpeed: Int, joystickSpeed: Int, joyDirMode: Int,
-        invertH: Boolean, invertV: Boolean, spinShot: Boolean, firmware: String
+        invertH: Boolean, invertV: Boolean, spinShot: Boolean, pitchLocked: Boolean, firmware: String
     ) {
         runOnUiThread {
             followSpeedIndex = followSpeed.coerceIn(0, 2)
@@ -1345,6 +1414,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 else -> 0
             }
             spinShotEnabled = spinShot
+            this.pitchLocked = pitchLocked
             if (firmware.isNotEmpty()) gimbalFirmware = firmware
         }
     }
