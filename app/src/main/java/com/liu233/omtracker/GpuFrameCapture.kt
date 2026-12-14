@@ -34,7 +34,8 @@ class GpuFrameCapture(
     data class PboMeta(
         var cx: Float = 0f,
         var cy: Float = 0f,
-        var cropSize: Float = 0f,
+        var cropW: Float = 0f,
+        var cropH: Float = 0f,
         var valid: Boolean = false
     )
 
@@ -60,6 +61,7 @@ class GpuFrameCapture(
             uniform vec4 uCropRect;    // (u0, v0, u1-u0, v1-v0) in [0..1] top-down screen UV
             uniform vec4 uEraseBox;    // (l, t, r, b) in [0..1] top-down screen UV; z <= 0 disables erase
             uniform vec2 uEraseBand;   // (bandU, bandV)
+            uniform vec2 uAfStep;      // (~5.5px / screenSize) for thin system-camera AF box erasure
             varying vec2 vUv;
 
             bool isBracketColor(vec3 c) {
@@ -67,6 +69,16 @@ class GpuFrameCapture(
                 bool isYellow = (c.r > 0.84 && c.g > 0.70 && c.b < 0.22);
                 bool isRed    = (c.r > 0.84 && c.g < 0.43 && c.b < 0.43);
                 return isGreen || isYellow || isRed;
+            }
+
+            bool isCamAfColor(vec3 c) {
+                bool isWhite = (c.r > 0.86 && c.g > 0.86 && c.b > 0.86);
+                bool isAfYellow = (c.r > 0.84 && c.g > 0.68 && c.b < 0.32);
+                return isWhite || isAfYellow;
+            }
+
+            float luma(vec3 c) {
+                return dot(c, vec3(0.299, 0.587, 0.114));
             }
 
             vec4 sampleScreen(vec2 sUv) {
@@ -78,6 +90,7 @@ class GpuFrameCapture(
             void main() {
                 vec2 uv = clamp(uCropRect.xy + vUv * uCropRect.zw, vec2(0.0), vec2(1.0));
                 vec4 col = sampleScreen(uv);
+                bool erased = false;
                 if (uEraseBox.z > 0.0) {
                     bool inBoxX = (uv.x >= uEraseBox.x - uEraseBand.x) && (uv.x <= uEraseBox.z + uEraseBand.x);
                     bool inBoxY = (uv.y >= uEraseBox.y - uEraseBand.y) && (uv.y <= uEraseBox.w + uEraseBand.y);
@@ -89,6 +102,22 @@ class GpuFrameCapture(
                         float shiftU = nearLeft ? (uEraseBand.x * 1.35) : (nearRight ? (-uEraseBand.x * 1.35) : 0.0);
                         float shiftV = nearTop ? (uEraseBand.y * 1.35) : (nearBot ? (-uEraseBand.y * 1.35) : 0.0);
                         col = sampleScreen(uv + vec2(shiftU, shiftV));
+                        erased = true;
+                    }
+                }
+                // Surgically erase thin white/yellow system-camera AF brackets (1D ridge check preserves solid white objects!)
+                if (!erased && isCamAfColor(col.rgb)) {
+                    float cL = luma(col.rgb);
+                    vec4 up = sampleScreen(uv - vec2(0.0, uAfStep.y));
+                    vec4 dn = sampleScreen(uv + vec2(0.0, uAfStep.y));
+                    if (cL - max(luma(up.rgb), luma(dn.rgb)) > 0.20) {
+                        col = 0.5 * (up + dn);
+                    } else {
+                        vec4 lt = sampleScreen(uv - vec2(uAfStep.x, 0.0));
+                        vec4 rt = sampleScreen(uv + vec2(uAfStep.x, 0.0));
+                        if (cL - max(luma(lt.rgb), luma(rt.rgb)) > 0.20) {
+                            col = 0.5 * (lt + rt);
+                        }
                     }
                 }
                 gl_FragColor = col;
@@ -131,6 +160,7 @@ class GpuFrameCapture(
     private var uCropRectLoc = 0
     private var uEraseBoxLoc = 0
     private var uEraseBandLoc = 0
+    private var uAfStepLoc = 0
     private val stMatrix = FloatArray(16)
 
     private val quadBuf: FloatBuffer = ByteBuffer.allocateDirect(QUAD_DATA.size * 4)
@@ -217,6 +247,7 @@ class GpuFrameCapture(
         uCropRectLoc = GLES20.glGetUniformLocation(program, "uCropRect")
         uEraseBoxLoc = GLES20.glGetUniformLocation(program, "uEraseBox")
         uEraseBandLoc = GLES20.glGetUniformLocation(program, "uEraseBand")
+        uAfStepLoc = GLES20.glGetUniformLocation(program, "uAfStep")
 
         val texs = IntArray(2)
         GLES20.glGenTextures(2, texs, 0)
@@ -306,6 +337,7 @@ class GpuFrameCapture(
 
         GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES20.glUniform4f(uCropRectLoc, u0, v0, u1 - u0, v1 - v0)
+        GLES20.glUniform2f(uAfStepLoc, 5.5f / width, 5.5f / height)
         if (eraseNormBox != null && !eraseNormBox.isEmpty) {
             GLES20.glUniform4f(uEraseBoxLoc, eraseNormBox.left, eraseNormBox.top, eraseNormBox.right, eraseNormBox.bottom)
             GLES20.glUniform2f(uEraseBandLoc, eraseBandPx / width, eraseBandPx / height)
@@ -359,17 +391,37 @@ class GpuFrameCapture(
         fallbackBuf: ByteBuffer,
         consumer: (rgbaBuf: ByteBuffer, metaCx: Float, metaCy: Float, metaCropSize: Float) -> Unit
     ) {
+        readTrackingPatchPboRect(
+            cx, cy, cropSize, cropSize, outSize, eraseNormBox, eraseBandPx, allowPipeline, fallbackBuf
+        ) { rgbaBuf, metaCx, metaCy, metaCropW, _ ->
+            consumer(rgbaBuf, metaCx, metaCy, metaCropW)
+        }
+    }
+
+    /**
+     * Rectangular Dual-PBO hot-path tracking crop readback (used by FEAR-XS and square trackers).
+     */
+    fun readTrackingPatchPboRect(
+        cx: Float, cy: Float, cropW: Float, cropH: Float,
+        outSize: Int,
+        eraseNormBox: RectF?,
+        eraseBandPx: Float,
+        allowPipeline: Boolean,
+        fallbackBuf: ByteBuffer,
+        consumer: (rgbaBuf: ByteBuffer, metaCx: Float, metaCy: Float, metaCropW: Float, metaCropH: Float) -> Unit
+    ) {
         val invW = 1f / width
         val invH = 1f / height
-        val half = cropSize * 0.5f
-        val u0 = (cx - half) * invW
-        val v0 = (cy - half) * invH
-        val u1 = (cx + half) * invW
-        val v1 = (cy + half) * invH
+        val halfW = cropW * 0.5f
+        val halfH = cropH * 0.5f
+        val u0 = (cx - halfW) * invW
+        val v0 = (cy - halfH) * invH
+        val u1 = (cx + halfW) * invW
+        val v1 = (cy + halfH) * invH
 
         if (!isGles3 || pboIds[0] == 0) {
             readRegionRgba(u0, v0, u1, v1, outSize, outSize, fallbackBuf, eraseNormBox, eraseBandPx)
-            consumer(fallbackBuf, cx, cy, cropSize)
+            consumer(fallbackBuf, cx, cy, cropW, cropH)
             return
         }
 
@@ -387,7 +439,8 @@ class GpuFrameCapture(
         pboMeta[pboWriteIdx].apply {
             this.cx = cx
             this.cy = cy
-            this.cropSize = cropSize
+            this.cropW = cropW
+            this.cropH = cropH
             this.valid = true
         }
         lastPboIssueNs = nowNs
@@ -403,7 +456,7 @@ class GpuFrameCapture(
         ) as? ByteBuffer
         if (mapped != null) {
             val m = pboMeta[mapIdx]
-            consumer(mapped, m.cx, m.cy, m.cropSize)
+            consumer(mapped, m.cx, m.cy, m.cropW, m.cropH)
             GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
         } else {
             // Defensive fallback if GPU driver refuses mapping
@@ -411,7 +464,7 @@ class GpuFrameCapture(
             fallbackBuf.clear()
             GLES20.glReadPixels(0, 0, outSize, outSize, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, fallbackBuf)
             fallbackBuf.rewind()
-            consumer(fallbackBuf, cx, cy, cropSize)
+            consumer(fallbackBuf, cx, cy, cropW, cropH)
         }
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         pboWriteIdx = 1 - pboWriteIdx

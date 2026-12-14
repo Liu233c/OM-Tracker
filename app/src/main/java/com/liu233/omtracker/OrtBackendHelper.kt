@@ -56,13 +56,17 @@ object OrtBackendHelper {
         val env = OrtEnvironment.getEnvironment()
         val modelPath = ensureModelFile(ctx, assetName).absolutePath
 
-        if (useNpu && isCnnModel) {
+        // Android 15+ (API 35+) deprecated NNAPI and removed vendor NPU/GPU HAL drivers, leaving only
+        // the slow single-threaded "nnapi-reference" CPU interpreter. Skip NNAPI on API 35+ and use XNNPACK!
+        if (useNpu && isCnnModel && android.os.Build.VERSION.SDK_INT < 35) {
             val nnRes = runCatching {
                 val nnOpts = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(1)
                     addConfigEntry("session.intra_op.allow_spinning", "0")
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    addNnapi(EnumSet.of(NNAPIFlags.USE_FP16))
+                    // CPU_DISABLED rejects Android 15/16/17's slow single-threaded "nnapi-reference" fallback,
+                    // ensuring NNAPI is only used when a genuine hardware NPU/GPU HAL driver is present!
+                    addNnapi(EnumSet.of(NNAPIFlags.USE_FP16, NNAPIFlags.CPU_DISABLED))
                     runCatching { addXnnpack(mapOf("intra_op_num_threads" to "4")) }
                 }
                 env.createSession(modelPath, nnOpts) to "NPU"

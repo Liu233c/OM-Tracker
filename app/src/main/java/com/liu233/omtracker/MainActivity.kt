@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var overlayGranted by mutableStateOf(false)
     private var usageGranted by mutableStateOf(false)
     private var blePermGranted by mutableStateOf(false)
-    private var selectedModelIndex by mutableIntStateOf(2) // 0=VitTrack, 1=NanoTrack v3, 2=YOLO + Vit
+    private var selectedModelIndex by mutableIntStateOf(2) // 0=YOLO11+FEAR, 1=FEAR-XS, 2=YOLO11+Vit (default), 3=VitTrack, 4=NanoTrack v3
     private var scenePresetIndex by mutableIntStateOf(2)   // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
     private var followSpeedIndex by mutableIntStateOf(2)   // 0=慢, 1=中, 2=快
     private var joystickSpeedIndex by mutableIntStateOf(2) // 0=慢, 1=中, 2=快
@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var useDeepReId by mutableStateOf(true)
     private var recordEcoMode by mutableStateOf(false)
     private var adaptiveFps by mutableStateOf(true)
+    private var autoReconnect by mutableStateOf(true)
     private var lastDeviceAddr by mutableStateOf("")
     private var lastDeviceName by mutableStateOf("")
     private var showScanDialog by mutableStateOf(false)
@@ -126,8 +127,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 putExtra(TrackerService.EXTRA_RESULT_CODE, res.resultCode)
                 putExtra(TrackerService.EXTRA_RESULT_DATA, data)
                 val modelStr = when (selectedModelIndex) {
-                    1 -> "nano"
+                    0 -> "fear_yolo"
+                    1 -> "fear"
                     2 -> "person"
+                    4 -> "nano"
                     else -> "vit"
                 }
                 putExtra(TrackerService.EXTRA_MODEL_TYPE, modelStr)
@@ -154,9 +157,15 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         enableEdgeToEdge()
         loadPrefs()
         ble = GimbalBleClient.get(this)
+        ble.setAutoReconnect(autoReconnect)
         ble.addListener(this)
         refreshPermissions()
         requestAllInitialPermissions()
+
+        // Auto-reconnect last gimbal on startup when enabled & BLE permission granted
+        if (autoReconnect && lastDeviceAddr.isNotEmpty() && !ble.isReady && hasBleScanPermissions()) {
+            ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })
+        }
 
         setContent {
             val dark = isSystemInDarkTheme()
@@ -561,8 +570,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = when (selectedModelIndex) {
-                                1 -> "Nano v3"
-                                2 -> "YOLO+Vit"
+                                0 -> "Y11+FEAR"
+                                1 -> "FEAR-XS"
+                                2 -> "Y11+Vit"
+                                4 -> "Nano v3"
                                 else -> "VitTrack"
                             },
                             fontSize = 22.sp,
@@ -750,10 +761,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         val sceneSummaries = listOf(
             "死区 3% · 35 帧缓入，适合慢移静物与开启防抖录像",
             "死区 2% · 25 帧缓入，适合日常跟拍",
-            "死区 1% · 10 帧快启，适合快速移动主体",
+            "死区 0.6% · 4 帧快启，适合快速移动主体",
             "死区 1.5% · 紧凑模板与 4×4 精细重检，适合远距小目标"
         )
-        val modelOptions = listOf("VitTrack", "NanoTrack v3", "YOLO + Vit")
+        val modelOptions = listOf("YOLO11 + FEAR", "FEAR-XS", "YOLO11 + Vit", "VitTrack", "NanoTrack v3")
         val trackSpeedOptions = listOf("柔和", "标准", "灵敏")
 
         LazyColumn(
@@ -778,10 +789,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         onSelectedIndexChange = { idx ->
                             scenePresetIndex = idx
                             when (idx) {
-                                0 -> { selectedModelIndex = 0; trackSpeedIndex = 0 } // 柔和稳拍
+                                0 -> { selectedModelIndex = 3; trackSpeedIndex = 0 } // 柔和稳拍
                                 1 -> { selectedModelIndex = 2; trackSpeedIndex = 1 } // 日常人像
                                 2 -> { selectedModelIndex = 2; trackSpeedIndex = 2 } // 运动敏捷
-                                3 -> { selectedModelIndex = 0; trackSpeedIndex = 1 } // 精细小目标
+                                3 -> { selectedModelIndex = 3; trackSpeedIndex = 1 } // 精细小目标
                             }
                             savePrefs()
                         }
@@ -938,6 +949,16 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         },
                         onClick = { triggerBleScan() }
                     )
+                    SuperSwitch(
+                        checked = autoReconnect,
+                        onCheckedChange = {
+                            autoReconnect = it
+                            ble.setAutoReconnect(it)
+                            savePrefs()
+                        },
+                        title = "自动重连云台",
+                        summary = "启动应用自动连接上次云台，意外断连时自动尝试恢复"
+                    )
                     if (bleReady) {
                         SuperArrow(
                             title = "断开当前云台",
@@ -996,7 +1017,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private fun loadPrefs() {
         val sp = getSharedPreferences("om_tracker_prefs", MODE_PRIVATE)
         scenePresetIndex = sp.getInt("scene_preset", 2).coerceIn(0, 3)
-        selectedModelIndex = sp.getInt("model_index", 2).coerceIn(0, 2)
+        selectedModelIndex = sp.getInt("model_index_v3", 2).coerceIn(0, 4)
         trackSpeedIndex = sp.getInt("track_speed", 2).coerceIn(0, 2)
         followSpeedIndex = sp.getInt("follow_speed", 2).coerceIn(0, 2)
         joystickSpeedIndex = sp.getInt("joystick_speed", 2).coerceIn(0, 2)
@@ -1004,6 +1025,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         useDeepReId = sp.getBoolean("use_deep_reid", true)
         recordEcoMode = sp.getBoolean("record_eco", false)
         adaptiveFps = sp.getBoolean("adaptive_fps", true)
+        autoReconnect = sp.getBoolean("auto_reconnect", true)
         lastDeviceAddr = sp.getString("last_dev_addr", "") ?: ""
         lastDeviceName = sp.getString("last_dev_name", "") ?: ""
     }
@@ -1011,7 +1033,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private fun savePrefs() {
         getSharedPreferences("om_tracker_prefs", MODE_PRIVATE).edit()
             .putInt("scene_preset", scenePresetIndex)
-            .putInt("model_index", selectedModelIndex)
+            .putInt("model_index_v3", selectedModelIndex)
             .putInt("track_speed", trackSpeedIndex)
             .putInt("follow_speed", followSpeedIndex)
             .putInt("joystick_speed", joystickSpeedIndex)
@@ -1019,6 +1041,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             .putBoolean("use_deep_reid", useDeepReId)
             .putBoolean("record_eco", recordEcoMode)
             .putBoolean("adaptive_fps", adaptiveFps)
+            .putBoolean("auto_reconnect", autoReconnect)
             .putString("last_dev_addr", lastDeviceAddr)
             .putString("last_dev_name", lastDeviceName)
             .apply()
@@ -1049,6 +1072,32 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         }
         if (!bleReady) {
             Toast.makeText(this, "提示：云台未连接，将仅预览视觉追踪框", Toast.LENGTH_SHORT).show()
+        }
+        // If TrackerService already holds an active MediaProjection, reuse it directly (no repeat screen-share popup!)
+        if (TrackerService.isProjectionActive) {
+            val svc = Intent(this, TrackerService::class.java).apply {
+                action = TrackerService.ACTION_RESUME_AND_UPDATE
+                val modelStr = when (selectedModelIndex) {
+                    0 -> "fear_yolo"
+                    1 -> "fear"
+                    2 -> "person"
+                    4 -> "nano"
+                    else -> "vit"
+                }
+                putExtra(TrackerService.EXTRA_MODEL_TYPE, modelStr)
+                putExtra(TrackerService.EXTRA_TRACK_SPEED, trackSpeedIndex)
+                putExtra(TrackerService.EXTRA_SCENE_PRESET, scenePresetIndex)
+                putExtra(TrackerService.EXTRA_USE_NPU, useNpu)
+                putExtra(TrackerService.EXTRA_USE_DEEP_REID, useDeepReId)
+                putExtra(TrackerService.EXTRA_RECORD_ECO, recordEcoMode)
+                putExtra(TrackerService.EXTRA_ADAPTIVE_FPS, adaptiveFps)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc)
+            } else {
+                startService(svc)
+            }
+            return
         }
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         captureLauncher.launch(mpm.createScreenCaptureIntent())

@@ -48,6 +48,7 @@ import kotlin.math.roundToInt
 
 class TrackerService : Service(), GimbalBleClient.Listener {
     companion object {
+        const val ACTION_RESUME_AND_UPDATE = "com.liu233.omtracker.RESUME_AND_UPDATE"
         const val EXTRA_RESULT_CODE   = "result_code"
         const val EXTRA_RESULT_DATA   = "result_data"
         const val EXTRA_MODEL_TYPE    = "model_type"
@@ -57,6 +58,9 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         const val EXTRA_USE_DEEP_REID = "use_deep_reid"
         const val EXTRA_RECORD_ECO    = "record_eco"
         const val EXTRA_ADAPTIVE_FPS  = "adaptive_fps"
+
+        @Volatile var isProjectionActive: Boolean = false
+            private set
 
         private const val FALLBACK_CAMERA_PKG = "com.android.camera"
         private val IGNORED_TRANSIENT_PKGS = setOf(
@@ -130,7 +134,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private var loadedUseNpu: Boolean? = null
     private var loadedUseDeepReId: Boolean? = null
     @Volatile private var activeBackendTag = "CPU"
-    @Volatile private var modelType = "person" // "vit", "nano", "person" (YOLO+Vit)
+    @Volatile private var modelType = "fear_yolo" // "fear_yolo", "fear", "person" (YOLO11+Vit), "vit", "nano"
     @Volatile private var trackSpeedLevel = 2  // 0=柔和, 1=标准, 2=灵敏
     @Volatile private var scenePreset = 2      // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
     @Volatile private var useNpu = true
@@ -198,14 +202,16 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private var serviceStartMs = 0L
 
     private val appearance = AppearanceMatcher()
-    // Ultra-low-latency filter for gimbal 0x23/0x09 (avoids phase lag in OM SE firmware PID!)
-    private val gCx = OneEuroFilter(3.2f, 0.06f, 1.0f)
-    private val gCy = OneEuroFilter(3.2f, 0.06f, 1.0f)
-    // Smooth visual-only filter for on-screen green box display
-    private val dCx = OneEuroFilter(1.5f, 0.018f, 1.0f)
-    private val dCy = OneEuroFilter(1.5f, 0.018f, 1.0f)
-    private val dW  = OneEuroFilter(0.7f, 0.004f, 1.0f)
-    private val dH  = OneEuroFilter(0.7f, 0.004f, 1.0f)
+    // Normalized [0..1] OneEuroFilters: beta must be scaled for [0..1] units (not pixel units!),
+    // otherwise cutoff stays stuck at minCutoff (~106ms lag!).
+    // High beta gives rock-solid static hold AND <8ms tracking lag during motion.
+    private val gCx = OneEuroFilter(5.0f, 22.0f, 1.5f)
+    private val gCy = OneEuroFilter(5.0f, 22.0f, 1.5f)
+    // Display filter for on-screen green box: zero static jitter + instantaneous motion follow!
+    private val dCx = OneEuroFilter(4.5f, 18.0f, 1.5f)
+    private val dCy = OneEuroFilter(4.5f, 18.0f, 1.5f)
+    private val dW  = OneEuroFilter(1.8f, 4.0f, 1.0f)
+    private val dH  = OneEuroFilter(1.8f, 4.0f, 1.0f)
 
     private val fgMonitorTask = object : Runnable {
         override fun run() {
@@ -367,9 +373,9 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         }
         startAsForeground()
 
-        val resCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-        @Suppress("DEPRECATION")
-        val resData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+        val prevModel = modelType
+        val prevNpu = useNpu
+        val prevReId = useDeepReId
         intent.getStringExtra(EXTRA_MODEL_TYPE)?.let { modelType = it }
         trackSpeedLevel = intent.getIntExtra(EXTRA_TRACK_SPEED, 2).coerceIn(0, 2)
         scenePreset = intent.getIntExtra(EXTRA_SCENE_PRESET, 2).coerceIn(0, 3)
@@ -377,6 +383,27 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         useDeepReId = intent.getBooleanExtra(EXTRA_USE_DEEP_REID, true)
         recordEcoMode = intent.getBooleanExtra(EXTRA_RECORD_ECO, false)
         adaptiveFps = intent.getBooleanExtra(EXTRA_ADAPTIVE_FPS, true)
+
+        // Reuse existing active MediaProjection without re-prompting the system screen-share dialog!
+        if (intent.action == ACTION_RESUME_AND_UPDATE && isProjectionActive && mediaProjection != null) {
+            serviceStartMs = System.currentTimeMillis()
+            lastDetectedPkg = resolvedCameraPkg
+            nonCameraStreak = 0
+            btnModel?.text = modelShortLabel(modelType)
+            if (prevModel != modelType || prevNpu != useNpu || prevReId != useDeepReId || tracker == null) {
+                stopTrackingTarget()
+                loadTrackerAsync(modelType)
+            }
+            setOverlaysVisibility(true)
+            uiHandler.postDelayed({ launchSystemCamera() }, 80L)
+            uiHandler.removeCallbacks(fgMonitorTask)
+            uiHandler.postDelayed(fgMonitorTask, 2000)
+            return START_NOT_STICKY
+        }
+
+        val resCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+        @Suppress("DEPRECATION")
+        val resData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
 
         if (resData == null) {
             Toast.makeText(this, "未获得录屏授权", Toast.LENGTH_SHORT).show()
@@ -518,9 +545,13 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         mediaProjection = mpm.getMediaProjection(resCode, resData)
+        isProjectionActive = (mediaProjection != null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             mediaProjection?.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() { stopSelf() }
+                override fun onStop() {
+                    isProjectionActive = false
+                    stopSelf()
+                }
             }, uiHandler)
         }
 
@@ -540,6 +571,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     }
 
     private fun stopCapture() {
+        isProjectionActive = false
         virtualDisplay?.release(); virtualDisplay = null
         visionHandler.post {
             gpuCapture?.release()
@@ -646,9 +678,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         btnModel = makePillItem(modelShortLabel(modelType), Color.WHITE, true).apply {
             setOnClickListener {
                 modelType = when (modelType) {
+                    "fear_yolo" -> "fear"
+                    "fear" -> "person"
+                    "person" -> "vit"
                     "vit" -> "nano"
-                    "nano" -> "person"
-                    else -> "vit"
+                    else -> "fear_yolo"
                 }
                 text = modelShortLabel(modelType)
                 stopTrackingTarget()
@@ -793,9 +827,14 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         controlBar?.let { runCatching { wm.removeView(it) } }; controlBar = null
     }
 
+    private fun isYoloAssisted(type: String): Boolean =
+        type == "fear_yolo" || type == "person"
+
     private fun modelShortLabel(type: String): String = when (type) {
-        "nano" -> "Nano"
+        "fear_yolo" -> "Y+F"
+        "fear" -> "FEAR"
         "person" -> "Y+V"
+        "nano" -> "Nano"
         else -> "Vit"
     }
 
@@ -827,6 +866,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 tracker = null
                 runCatching {
                     when (type) {
+                        "fear_yolo", "fear" -> {
+                            val ft = FearTracker(this, npuFlag)
+                            tracker = ft
+                            activeBackendTag = ft.backendTag
+                        }
                         "nano" -> {
                             val nt = NanoTrackTracker(this, npuFlag)
                             tracker = nt
@@ -914,26 +958,29 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     private fun autoDetectViewfinderBounds(buf: ByteBuffer, w: Int, h: Int, rowStride: Int, pixelStride: Int) {
         if (screenW > screenH) return
-        val sampleCols = intArrayOf(w / 5, w * 2 / 5, w * 3 / 5, w * 4 / 5)
-        fun rowAvgLuma(y: Int): Float {
+        val topSampleCols = intArrayOf(w / 5, w * 2 / 5, w * 3 / 5, w * 4 / 5)
+        // Sample near left/right outer edges for bottom bound so the center white shutter button & gallery icon
+        // in 3:4 Photo mode never bias the viewfinder bottom downward!
+        val botSampleCols = intArrayOf((w * 0.04f).toInt().coerceAtLeast(2), (w * 0.96f).toInt().coerceAtMost(w - 3))
+        fun rowAvgLuma(y: Int, cols: IntArray): Float {
             val rowOff = y * rowStride
             var sum = 0f
-            for (x in sampleCols) {
+            for (x in cols) {
                 val p = rowOff + x * pixelStride
                 sum += (buf.get(p).toInt() and 0xFF) +
                     (buf.get(p + 1).toInt() and 0xFF) +
                     (buf.get(p + 2).toInt() and 0xFF)
             }
-            return sum / (sampleCols.size * 3f)
+            return sum / (cols.size * 3f)
         }
 
         var topY = (h * VF_TOP_FRAC).toInt()
         for (y in (h * 0.06f).toInt()..(h * 0.30f).toInt() step 3) {
-            if (rowAvgLuma(y) > 14f) { topY = y; break }
+            if (rowAvgLuma(y, topSampleCols) > 14f) { topY = y; break }
         }
         var botY = (h * VF_BOTTOM_FRAC).toInt()
         for (y in (h * 0.94f).toInt() downTo (h * 0.65f).toInt() step 3) {
-            if (rowAvgLuma(y) > 14f) { botY = y; break }
+            if (rowAvgLuma(y, botSampleCols) > 14f) { botY = y; break }
         }
         if (botY - topY >= h * 0.45f) {
             val topFrac = topY.toFloat() / h
@@ -1085,10 +1132,10 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             imuRateDegPerSec = 0f
         }
 
-        // Adaptive 30 / 60 fps pacing (or 22 fps in 4K Eco mode)
+        // Adaptive 30 / 60 fps pacing: boost to 60 fps on even gentle movement (>6%/s), 30 fps only when truly still
         if (recordEcoMode && (nowNs - lastTrackFrameNs < 44_000_000L)) return
         val normSpeed = kotlin.math.hypot(velCapX.toDouble(), velCapY.toDouble()).toFloat() / max(1f, vfCapRect.width())
-        val isFastMotion = (normSpeed > 0.16f) || (imuRateDegPerSec > 12f) || (lostFrames > 0) || (goodFramesCount < 15)
+        val isFastMotion = (normSpeed > 0.06f) || (imuRateDegPerSec > 8f) || (lostFrames > 0) || (goodFramesCount < 15)
         if (isFastMotion) {
             highMotionHoldUntilNs = nowNs + 650_000_000L
         }
@@ -1181,12 +1228,12 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             anchorAppSim = latestAnchorAppSim,
             predDx = predDx,
             predDy = predDy,
-            allowPboPipeline = !inSlow30Fps && !recordEcoMode
+            allowPboPipeline = false
         ) ?: return
         if (!trackingActive || trackingSessionId != mySession) return
 
         val yoloSnapBox = asyncYoloAssistBox
-        if (yoloSnapBox != null && modelType == "person" && initYoloClassId >= 0) {
+        if (yoloSnapBox != null && isYoloAssisted(modelType) && initYoloClassId >= 0) {
             asyncYoloAssistBox = null
             if (rectIou(res.box, yoloSnapBox) >= 0.34f) {
                 // Gentle fusion + softAdjust preserves dynamic template & avoids temporal lag pullback
@@ -1236,7 +1283,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lastGoodCapCx = curCx
             lastGoodCapCy = curCy
 
-            val needYolo = (modelType == "person" && initYoloClassId >= 0 && (goodFramesCount % 6 == 0))
+            val needYolo = (isYoloAssisted(modelType) && initYoloClassId >= 0 && (goodFramesCount % 6 == 0))
             val needAnchorCheck = (goodFramesCount % 12 == 0)
             val needApp = (res.score >= 0.78f && (goodFramesCount % 18 == 0))
             val needReId = (useDeepReId && res.score >= 0.80f && (goodFramesCount % 36 == 0))
@@ -1313,20 +1360,36 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         val vw = dW.filter(rawSw, nowNs)
         val vh = dH.filter(rawSh, nowNs)
 
-        if (nowNs - lastVotSendNs >= 31_000_000L) {
+        if (nowNs - lastVotSendNs >= 22_000_000L) {
             lastVotSendNs = nowNs
             val deadzone = when (scenePreset) {
-                0 -> 0.030f; 2 -> 0.010f; 3 -> 0.015f; else -> 0.020f
+                0 -> 0.030f; 2 -> 0.006f; 3 -> 0.015f; else -> 0.020f
             }
             val rampFrames = when (scenePreset) {
-                0 -> 35; 2 -> 10; 3 -> 15; else -> 25
+                0 -> 35; 2 -> 4; 3 -> 15; else -> 20
             }
+            val rampMin = if (scenePreset == 2) 0.35f else 0.18f
             val gain = when (trackSpeedLevel) {
-                0 -> 0.80f; 2 -> 1.20f; else -> 1.0f
+                0 -> 0.80f; 2 -> 1.45f; else -> 1.05f
             }
-            val rampK = (goodFramesCount.toFloat() / rampFrames).coerceIn(0.18f, 1.0f)
-            val errX = applySoftDeadzone(gx - 0.5f, deadzone) * gain * rampK
-            val errY = applySoftDeadzone(gy - 0.5f, deadzone) * gain * rampK
+            val leadSec = when {
+                scenePreset == 0 -> 0f
+                trackSpeedLevel == 2 -> 0.042f
+                trackSpeedLevel == 1 -> 0.024f
+                else -> 0.012f
+            }
+            val normVx = (velCapX / max(1f, vfCapRect.width())).coerceIn(-1.5f, 1.5f)
+            val normVy = (velCapY / max(1f, vfCapRect.height())).coerceIn(-1.5f, 1.5f)
+            val leadX = if (abs(normVx) > 0.05f) (normVx * leadSec).coerceIn(-0.06f, 0.06f) else 0f
+            val leadY = if (abs(normVy) > 0.05f) (normVy * leadSec).coerceIn(-0.06f, 0.06f) else 0f
+
+            val rampK = (goodFramesCount.toFloat() / rampFrames).coerceIn(rampMin, 1.0f)
+            val rawErrX = applySoftDeadzone((gx + leadX) - 0.5f, deadzone)
+            val rawErrY = applySoftDeadzone((gy + leadY) - 0.5f, deadzone)
+            val nlBoostX = if (trackSpeedLevel == 2) (1f + 0.35f * kotlin.math.min(0.5f, abs(rawErrX))) else 1f
+            val nlBoostY = if (trackSpeedLevel == 2) (1f + 0.35f * kotlin.math.min(0.5f, abs(rawErrY))) else 1f
+            val errX = rawErrX * gain * nlBoostX * rampK
+            val errY = rawErrY * gain * nlBoostY * rampK
             val sxAdj = (0.5f + errX).coerceIn(0.02f, 0.98f)
             val syAdj = (0.5f + errY).coerceIn(0.02f, 0.98f)
 
@@ -1556,6 +1619,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     }
 
     override fun onDestroy() {
+        isProjectionActive = false
         ble.removeListener(this)
         uiHandler.removeCallbacks(fgMonitorTask)
         trackingSessionId++

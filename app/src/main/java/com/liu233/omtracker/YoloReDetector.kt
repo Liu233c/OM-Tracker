@@ -37,7 +37,7 @@ class YoloReDetector(ctx: Context, useNpu: Boolean = true) {
         var w = 640
         var h = 640
         runCatching {
-            val (created, _) = OrtBackendHelper.createSession(ctx, "yolov8n.onnx", useNpu, isCnnModel = true)
+            val (created, _) = OrtBackendHelper.createSession(ctx, "yolo11n.onnx", useNpu, isCnnModel = true)
             s = created
             val entry = created.inputInfo.entries.first()
             name = entry.key

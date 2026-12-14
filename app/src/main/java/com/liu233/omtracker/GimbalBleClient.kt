@@ -87,6 +87,26 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     private var keepaliveTick = 0
     private var enablingSvcChg = false
 
+    // Auto-reconnect state (bounded backoff on unexpected drops; cancelled on manual disconnect/scan)
+    @Volatile var autoReconnectEnabled: Boolean = true
+    @Volatile private var manualDisconnect = false
+    private var reconnectAttempt = 0
+    private var reconnectTargetAddr = ""
+    private var reconnectTargetName = ""
+    private val reconnectDelaysMs = longArrayOf(1500L, 3000L, 5000L, 8000L, 10000L, 10000L)
+    private val autoReconnectTask = Runnable {
+        if (!autoReconnectEnabled || manualDisconnect || isReady) return@Runnable
+        val addr = reconnectTargetAddr
+        if (addr.isBlank()) return@Runnable
+        val adp = adapter ?: return@Runnable
+        if (!adp.isEnabled) {
+            updateState("蓝牙未开启，暂停自动重连", false, 23)
+            return@Runnable
+        }
+        val dev = runCatching { adp.getRemoteDevice(addr) }.getOrNull() ?: return@Runnable
+        connectInternal(dev, reconnectTargetName.ifEmpty { "Osmo Mobile" }, isAutoRetry = true)
+    }
+
     // Real hardware calibration state machine (driven by 0x04/0x08 ACK + 0x04/0x05 flags & attitude settling)
     @Volatile private var calibActive = false
     private var calibAckReceived = false
@@ -125,9 +145,18 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         listeners.remove(l)
     }
 
+    fun setAutoReconnect(enabled: Boolean) {
+        autoReconnectEnabled = enabled
+        if (!enabled) {
+            ioHandler.removeCallbacks(autoReconnectTask)
+            reconnectAttempt = 0
+        }
+    }
+
     fun startScan() {
         val adp = adapter ?: return
         if (!adp.isEnabled) return
+        ioHandler.removeCallbacks(autoReconnectTask)
         stopScan()
         seenDevices.clear()
         scanner = adp.bluetoothLeScanner ?: return
@@ -167,15 +196,29 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     }
 
     fun connect(device: BluetoothDevice, fallbackName: String? = null) {
+        manualDisconnect = false
+        reconnectAttempt = 0
+        ioHandler.removeCallbacks(autoReconnectTask)
+        connectInternal(device, fallbackName, isAutoRetry = false)
+    }
+
+    private fun connectInternal(device: BluetoothDevice, fallbackName: String?, isAutoRetry: Boolean) {
         stopScan()
-        disconnect()
+        closeGattSilent()
         rxLen = 0
         txQueue.clear()
         latestVotFrame.set(null)
         txInFlight.set(false)
         deviceName = device.name?.takeIf { it.isNotBlank() } ?: fallbackName ?: "Osmo Mobile"
         deviceAddress = device.address
-        updateState("正在连接 $deviceName", false, 23)
+        reconnectTargetAddr = deviceAddress
+        reconnectTargetName = deviceName
+        val label = if (isAutoRetry) {
+            "正在自动重连 $deviceName ($reconnectAttempt/${reconnectDelaysMs.size})"
+        } else {
+            "正在连接 $deviceName"
+        }
+        updateState(label, false, 23)
         gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
         } else {
@@ -191,7 +234,7 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         return true
     }
 
-    fun disconnect() {
+    private fun closeGattSilent() {
         isReady = false
         ioHandler.removeCallbacks(keepaliveTask)
         ioHandler.removeCallbacks(txWatchdog)
@@ -207,6 +250,13 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             oldGatt?.disconnect()
             oldGatt?.close()
         }
+    }
+
+    fun disconnect() {
+        manualDisconnect = true
+        reconnectAttempt = 0
+        ioHandler.removeCallbacks(autoReconnectTask)
+        closeGattSilent()
         updateState("未连接", false, 23)
     }
 
@@ -227,7 +277,17 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             calibActive = false
             notifyCalibration(false, 0, "云台连接已断开，校准中断", finished = true, success = false)
         }
-        updateState(reason, false, 23)
+        if (autoReconnectEnabled && !manualDisconnect && reconnectTargetAddr.isNotBlank() &&
+            reconnectAttempt < reconnectDelaysMs.size
+        ) {
+            val delayMs = reconnectDelaysMs[reconnectAttempt]
+            reconnectAttempt++
+            updateState("$reason，${delayMs / 1000}s 后自动重连 ($reconnectAttempt/${reconnectDelaysMs.size})", false, 23)
+            ioHandler.removeCallbacks(autoReconnectTask)
+            ioHandler.postDelayed(autoReconnectTask, delayMs)
+        } else {
+            updateState(reason, false, 23)
+        }
     }
 
     private fun notifyCalibration(
@@ -260,6 +320,7 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 updateState("已连接，协商MTU...", false, 23)
                 refreshGattCache(g)
+                runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 if (!g.requestMtu(517)) g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 cleanupGattOnDrop(g, "已断开")
@@ -302,6 +363,8 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 return
             }
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                reconnectAttempt = 0
+                ioHandler.removeCallbacks(autoReconnectTask)
                 updateState("已连接就绪 (MTU=$currentMtu)", true, currentMtu)
                 keepaliveTick = 0
                 ioHandler.removeCallbacks(keepaliveTask)
