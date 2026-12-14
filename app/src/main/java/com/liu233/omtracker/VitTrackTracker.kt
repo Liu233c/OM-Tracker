@@ -12,6 +12,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -75,10 +76,13 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     private val searchArr = FloatArray(3 * X_SIZE * X_SIZE)
     private val probeSearchArr = FloatArray(3 * X_SIZE * X_SIZE)
 
-    // Reusable output read buffers
+    // Reusable output read buffers & Top-3 multi-peak buffers (zero GC)
     private val out1Arr = FloatArray(GRID_N)
     private val out2Arr = FloatArray(2 * GRID_N)
     private val out3Arr = FloatArray(2 * GRID_N)
+    private val topIdx = IntArray(3)
+    private val topRaw = FloatArray(3)
+    private val topWeighted = FloatArray(3)
 
     // Pre-allocated GPU readback buffers (256KB max instead of 7.2MB full-screen copy!)
     private val gpuZBuf: ByteBuffer = ByteBuffer.allocateDirect(Z_SIZE * Z_SIZE * 4)
@@ -118,6 +122,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     override fun initFromGpu(gpu: GpuFrameCapture, initBox: RectF, roi: RectF): Boolean {
+        gpu.resetPbo()
         bw = max(8f, initBox.width())
         bh = max(8f, initBox.height())
         initBw = bw
@@ -129,11 +134,9 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
         val zFac = if (isSmallTarget) 1.6f else Z_FACTOR
         val cropSize = max(14f, ceil(baseSize) * zFac)
-        readGpuPatchNormalized(gpu, cx, cy, cropSize, Z_SIZE, gpuZBuf, gpuZBytes, null, 14f, anchorArr)
         synchronized(sessionLock) {
-            anchorBuf.clear(); anchorBuf.put(anchorArr); anchorBuf.rewind()
-            System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
-            dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
+            readGpuPatchNormalizedToBuf(gpu, cx, cy, cropSize, Z_SIZE, gpuZBuf, gpuZBytes, null, 14f, anchorBuf, anchorArr)
+            copyFloatBuf(anchorBuf, dynBuf)
             hasDynTemplate = false
             stableHighConfFrames = 0
             initialized = true
@@ -143,30 +146,48 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     override fun trackFromGpu(
         gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, eraseBandPx: Float,
-        searchScaleMul: Float, anchorAppSim: Float
+        searchScaleMul: Float, anchorAppSim: Float,
+        predDx: Float, predDy: Float, allowPboPipeline: Boolean
     ): VisualTracker.Result? {
         if (!initialized) return null
         val t0 = System.nanoTime()
 
         val minCrop = if (isSmallTarget) 140f else 32f
         val xFac = if (isSmallTarget) 4.8f else X_FACTOR
-        val cropSize = max(minCrop, ceil(sqrt((bw * bh).toDouble())).toFloat() * xFac * searchScaleMul)
-        readGpuPatchNormalized(gpu, cx, cy, cropSize, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, eraseBandPx, searchArr)
+        val reqCropSize = max(minCrop, ceil(sqrt((bw * bh).toDouble())).toFloat() * xFac * searchScaleMul)
+        val predCx = (cx + predDx).coerceIn(roi.left, roi.right)
+        val predCy = (cy + predDy).coerceIn(roi.top, roi.bottom)
 
-        var best: VisualTracker.Result?
+        var usedCx = predCx
+        var usedCy = predCy
+        var usedCrop = reqCropSize
+        var best: VisualTracker.Result? = null
+
         synchronized(sessionLock) {
-            searchBuf.clear(); searchBuf.put(searchArr); searchBuf.rewind()
+            gpu.readTrackingPatchPbo(
+                predCx, predCy, reqCropSize, X_SIZE,
+                eraseNormBox, eraseBandPx, allowPboPipeline, gpuXBuf
+            ) { rgbaBuf, metaCx, metaCy, metaCrop ->
+                usedCx = metaCx
+                usedCy = metaCy
+                usedCrop = metaCrop
+                NativePreproc.convertRgbaToNchwNorm(rgbaBuf, searchBuf, X_SIZE * X_SIZE, gpuXBytes, searchArr)
+            }
             val primaryTpl = if (hasDynTemplate) dynBuf else anchorBuf
-            val primaryRes = runInferenceLocked(primaryTpl, searchBuf, cx, cy, cropSize, roi, useHanning = true)
-                ?: return null
+            val primaryRes = runInferenceLocked(
+                primaryTpl, searchBuf, usedCx, usedCy, usedCrop, roi,
+                useHanning = true, expectedCx = predCx, expectedCy = predCy, refBw = bw, refBh = bh
+            ) ?: return null
             best = primaryRes
 
             if (hasDynTemplate && primaryRes.score < 0.62f) {
-                val anchorRes = runInferenceLocked(anchorBuf, searchBuf, cx, cy, cropSize, roi, useHanning = true)
+                val anchorRes = runInferenceLocked(
+                    anchorBuf, searchBuf, usedCx, usedCy, usedCrop, roi,
+                    useHanning = true, expectedCx = predCx, expectedCy = predCy, refBw = bw, refBh = bh
+                )
                 if (anchorRes != null && anchorRes.score > primaryRes.score + 0.04f) {
                     best = anchorRes
-                    System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
-                    dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
+                    copyFloatBuf(anchorBuf, dynBuf)
                     hasDynTemplate = false
                     stableHighConfFrames = 0
                 }
@@ -178,7 +199,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val predBox = res.box
 
         if (score >= 0.30f) {
-            val jumpDist = hypot((predBox.centerX() - cx).toDouble(), (predBox.centerY() - cy).toDouble()).toFloat()
+            val jumpDist = hypot((predBox.centerX() - predCx).toDouble(), (predBox.centerY() - predCy).toDouble()).toFloat()
             val maxJump = if (isSmallTarget) max(110f, max(bw, bh) * 2.5f) else (max(bw, bh) * 0.85f + 24f)
             if (jumpDist <= maxJump || score >= 0.78f) {
                 cx = predBox.centerX()
@@ -200,16 +221,15 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
             }
         }
 
-        // Guarded dual-template online update directly from GPU texture!
+        // Guarded dual-template online update directly from GPU texture + NEON
         if (!isSmallTarget && score >= 0.84f && res.peakMargin >= 0.24f && anchorAppSim >= 0.64f) {
             stableHighConfFrames++
             if (stableHighConfFrames >= DYN_UPDATE_STABLE_FRAMES) {
                 val scaleRatio = (bw * bh) / max(1f, initBw * initBh)
                 if (scaleRatio in 0.50f..2.0f) {
                     val zCrop = max(16f, ceil(sqrt((bw * bh).toDouble())).toFloat() * Z_FACTOR)
-                    readGpuPatchNormalized(gpu, cx, cy, zCrop, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, dynArr)
                     synchronized(sessionLock) {
-                        dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
+                        readGpuPatchNormalizedToBuf(gpu, cx, cy, zCrop, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, dynBuf, dynArr)
                         hasDynTemplate = true
                     }
                 }
@@ -226,9 +246,18 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         )
     }
 
-    private fun readGpuPatchNormalized(
+    private fun copyFloatBuf(src: FloatBuffer, dst: FloatBuffer) {
+        src.rewind()
+        dst.clear()
+        dst.put(src)
+        src.rewind()
+        dst.rewind()
+    }
+
+    private fun readGpuPatchNormalizedToBuf(
         gpu: GpuFrameCapture, centerX: Float, centerY: Float, cropSize: Float,
-        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, eraseBandPx: Float, dst: FloatArray
+        outSize: Int, readBuf: ByteBuffer, fallbackBytes: ByteArray,
+        eraseNormBox: RectF?, eraseBandPx: Float, dstBuf: FloatBuffer, fallbackArr: FloatArray
     ) {
         val invW = 1f / gpu.width
         val invH = 1f / gpu.height
@@ -238,20 +267,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val u1 = (centerX + half) * invW
         val v1 = (centerY + half) * invH
         gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox, eraseBandPx)
-        readBuf.get(bytes, 0, bytes.size)
-
-        val plane = outSize * outSize
-        val inv255 = 1f / 255f
-        var p = 0
-        for (i in 0 until plane) {
-            val r = (bytes[p].toInt() and 0xFF) * inv255
-            val g = (bytes[p + 1].toInt() and 0xFF) * inv255
-            val b = (bytes[p + 2].toInt() and 0xFF) * inv255
-            dst[i] = (r - MEAN_R) / STD_R
-            dst[plane + i] = (g - MEAN_G) / STD_G
-            dst[2 * plane + i] = (b - MEAN_B) / STD_B
-            p += 4
-        }
+        NativePreproc.convertRgbaToNchwNorm(readBuf, dstBuf, outSize * outSize, fallbackBytes, fallbackArr)
     }
 
     override fun relock(box: RectF) {
@@ -260,8 +276,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
             cy = box.centerY()
             bw = max(8f, box.width())
             bh = max(8f, box.height())
-            System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
-            dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
+            copyFloatBuf(anchorBuf, dynBuf)
             hasDynTemplate = false
             stableHighConfFrames = 0
         }
@@ -289,7 +304,10 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         cropRgbBilinear(rgba, rowStride, pixelStride, roi, null, probeCx, probeCy, cropSize, X_SIZE, probeSearchArr)
         val res = synchronized(sessionLock) {
             probeSearchBuf.clear(); probeSearchBuf.put(probeSearchArr); probeSearchBuf.rewind()
-            runInferenceLocked(anchorBuf, probeSearchBuf, probeCx, probeCy, cropSize, roi, useHanning = false)
+            runInferenceLocked(
+                anchorBuf, probeSearchBuf, probeCx, probeCy, cropSize, roi,
+                useHanning = false, expectedCx = probeCx, expectedCy = probeCy, refBw = refW, refBh = refH
+            )
         } ?: return null
         val ms = (System.nanoTime() - t0) * 1e-6f
         return VisualTracker.Result(res.box, res.score, ms, res.peakMargin)
@@ -297,7 +315,8 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     private fun runInferenceLocked(
         tplBuf: FloatBuffer, xBuf: FloatBuffer, searchCx: Float, searchCy: Float,
-        cropSize: Float, roi: RectF, useHanning: Boolean
+        cropSize: Float, roi: RectF, useHanning: Boolean,
+        expectedCx: Float, expectedCy: Float, refBw: Float, refBh: Float
     ): VisualTracker.Result? {
         return runCatching {
             tplBuf.rewind()
@@ -305,46 +324,90 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
             OnnxTensor.createTensor(env, tplBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { zT ->
                 OnnxTensor.createTensor(env, xBuf, longArrayOf(1, 3, X_SIZE.toLong(), X_SIZE.toLong())).use { xT ->
                     session.run(mapOf("template" to zT, "search" to xT)).use { res ->
-                        // Zero-GC direct FloatBuffer reads (no nested Java arrays!)
+                        // Zero-GC direct FloatBuffer reads
                         (res[0] as OnnxTensor).floatBuffer.get(out1Arr)
                         (res[1] as OnnxTensor).floatBuffer.get(out2Arr)
                         (res[2] as OnnxTensor).floatBuffer.get(out3Arr)
 
-                        var bestW = -1e9f
-                        var bestIdx = 136
-                        var rawScore = 0f
-                        for (i in 0 until GRID_N) {
-                            val sc = out1Arr[i]
-                            val wsc = if (useHanning) sc * hanning[i] else sc
-                            if (wsc > bestW) {
-                                bestW = wsc
-                                rawScore = sc
-                                bestIdx = i
+                        // Extract Top-3 non-overlapping local peaks (Chebyshev dist >= 3 cells)
+                        var peakCount = 0
+                        for (k in 0 until 3) {
+                            var bestW = -1e9f
+                            var bestI = -1
+                            var bestRaw = 0f
+                            for (i in 0 until GRID_N) {
+                                val gx = i % GRID
+                                val gy = i / GRID
+                                var suppressed = false
+                                for (p in 0 until peakCount) {
+                                    val px = topIdx[p] % GRID
+                                    val py = topIdx[p] / GRID
+                                    if (abs(gx - px) < 3 && abs(gy - py) < 3) {
+                                        suppressed = true
+                                        break
+                                    }
+                                }
+                                if (suppressed) continue
+                                val sc = out1Arr[i]
+                                val wsc = if (useHanning) sc * hanning[i] else sc
+                                if (wsc > bestW) {
+                                    bestW = wsc
+                                    bestRaw = sc
+                                    bestI = i
+                                }
+                            }
+                            if (bestI >= 0) {
+                                topIdx[peakCount] = bestI
+                                topRaw[peakCount] = bestRaw
+                                topWeighted[peakCount] = bestW
+                                peakCount++
+                            } else {
+                                break
                             }
                         }
 
-                        val bestX = bestIdx % GRID
-                        val bestY = bestIdx / GRID
-                        var secondPeak = 0f
-                        for (y in 0 until GRID) {
-                            for (x in 0 until GRID) {
-                                if (abs(x - bestX) >= 3 || abs(y - bestY) >= 3) {
-                                    val sc = out1Arr[y * GRID + x]
-                                    if (sc > secondPeak) secondPeak = sc
+                        var chosenIdx = if (peakCount > 0) topIdx[0] else 136
+                        var rawScore = if (peakCount > 0) topRaw[0] else 0f
+                        val secondPeak = if (peakCount >= 2) topRaw[1] else 0f
+                        val peakMargin = rawScore - secondPeak
+
+                        // Multi-peak kinematic gating when a distractor peak rivals the primary peak
+                        if (useHanning && peakCount >= 2 && peakMargin < 0.16f && secondPeak >= 0.30f) {
+                            val sigma = max(48f, max(refBw, refBh) * 0.90f)
+                            val inv2Sig2 = 0.5f / (sigma * sigma)
+                            var bestArb = -1e9f
+                            for (p in 0 until peakCount) {
+                                val idx = topIdx[p]
+                                val px = idx % GRID
+                                val py = idx / GRID
+                                val pcx = (px + out3Arr[idx]) / GRID
+                                val pcy = (py + out3Arr[GRID_N + idx]) / GRID
+                                val candCx = searchCx + (pcx - 0.5f) * cropSize
+                                val candCy = searchCy + (pcy - 0.5f) * cropSize
+                                val dx = candCx - expectedCx
+                                val dy = candCy - expectedCy
+                                val kin = exp((-(dx * dx + dy * dy) * inv2Sig2).toDouble()).toFloat()
+                                val arb = topRaw[p] * 0.72f + kin * 0.28f
+                                if (arb > bestArb) {
+                                    bestArb = arb
+                                    chosenIdx = idx
+                                    rawScore = topRaw[p]
                                 }
                             }
                         }
-                        val peakMargin = rawScore - secondPeak
+
+                        val bestX = chosenIdx % GRID
+                        val bestY = chosenIdx / GRID
                         val effectiveScore = when {
                             !useHanning && peakMargin < 0.14f -> rawScore * 0.65f
                             useHanning && peakMargin < 0.08f && rawScore < 0.72f -> rawScore * 0.78f
                             else -> rawScore
                         }
 
-                        val offX = out3Arr[bestIdx]
-                        val offY = out3Arr[GRID_N + bestIdx]
-                        val sizeW = out2Arr[bestIdx]
-                        val sizeH = out2Arr[GRID_N + bestIdx]
+                        val offX = out3Arr[chosenIdx]
+                        val offY = out3Arr[GRID_N + chosenIdx]
+                        val sizeW = out2Arr[chosenIdx]
+                        val sizeH = out2Arr[GRID_N + chosenIdx]
 
                         val predCx = (bestX + offX) / GRID
                         val predCy = (bestY + offY) / GRID

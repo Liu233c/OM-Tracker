@@ -64,6 +64,13 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     private val clsArr = FloatArray(2 * SCORE_N)
     private val locArr = FloatArray(4 * SCORE_N)
     private val scoreGrid = FloatArray(SCORE_N)
+    private val pScoreGrid = FloatArray(SCORE_N)
+    private val penaltyGrid = FloatArray(SCORE_N)
+    private val pcxGrid = FloatArray(SCORE_N)
+    private val pcyGrid = FloatArray(SCORE_N)
+    private val pwGrid = FloatArray(SCORE_N)
+    private val phGrid = FloatArray(SCORE_N)
+    private val topIdx = IntArray(3)
 
     private val gpuZBuf: ByteBuffer = ByteBuffer.allocateDirect(Z_SIZE * Z_SIZE * 4)
     private val gpuXBuf: ByteBuffer = ByteBuffer.allocateDirect(X_SIZE * X_SIZE * 4)
@@ -107,6 +114,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     override fun initFromGpu(gpu: GpuFrameCapture, initBox: RectF, roi: RectF): Boolean {
+        gpu.resetPbo()
         bw = max(8f, initBox.width())
         bh = max(8f, initBox.height())
         initBw = bw
@@ -137,8 +145,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val wz = tbw + ctxAmt * (tbw + tbh)
         val hz = tbh + ctxAmt * (tbw + tbh)
         val sz = max(14f, round(sqrt((wz * hz).toDouble())).toFloat())
-        readGpuPatchBgr255(gpu, tcx, tcy, sz, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, zInArr)
-        zInBuf.clear(); zInBuf.put(zInArr); zInBuf.rewind()
+        readGpuPatchBgr255ToBuf(gpu, tcx, tcy, sz, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, zInBuf, zInArr)
         return runCatching {
             OnnxTensor.createTensor(env, zInBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { t ->
                 backbone.run(mapOf("input" to t)).use { res ->
@@ -152,7 +159,8 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     override fun trackFromGpu(
         gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, eraseBandPx: Float,
-        searchScaleMul: Float, anchorAppSim: Float
+        searchScaleMul: Float, anchorAppSim: Float,
+        predDx: Float, predDy: Float, allowPboPipeline: Boolean
     ): VisualTracker.Result? {
         if (!initialized) return null
         val t0 = System.nanoTime()
@@ -160,22 +168,39 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val wz = bw + CONTEXT_AMOUNT * (bw + bh)
         val hz = bh + CONTEXT_AMOUNT * (bw + bh)
         val sz = max(16f, sqrt((wz * hz).toDouble()).toFloat()) * searchScaleMul
-        val sx = max(if (isSmallTarget) 140f else 32f, sz * (X_SIZE.toFloat() / Z_SIZE.toFloat()))
-        val effScaleZ = X_SIZE / sx
+        val reqSx = max(if (isSmallTarget) 140f else 32f, sz * (X_SIZE.toFloat() / Z_SIZE.toFloat()))
+        val predCx = (cx + predDx).coerceIn(roi.left, roi.right)
+        val predCy = (cy + predDy).coerceIn(roi.top, roi.bottom)
 
-        readGpuPatchBgr255(gpu, cx, cy, sx, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, eraseBandPx, xInArr)
+        var usedCx = predCx
+        var usedCy = predCy
+        var usedSx = reqSx
+        var best: VisualTracker.Result? = null
 
-        var best: VisualTracker.Result?
         synchronized(sessionLock) {
-            xInBuf.clear(); xInBuf.put(xInArr); xInBuf.rewind()
+            gpu.readTrackingPatchPbo(
+                predCx, predCy, reqSx, X_SIZE,
+                eraseNormBox, eraseBandPx, allowPboPipeline, gpuXBuf
+            ) { rgbaBuf, metaCx, metaCy, metaSx ->
+                usedCx = metaCx
+                usedCy = metaCy
+                usedSx = metaSx
+                NativePreproc.convertRgbaToNchwBgr255(rgbaBuf, xInBuf, X_SIZE * X_SIZE, gpuXBytes, xInArr)
+            }
+            val effScaleZ = X_SIZE / usedSx
             if (!extractSearchFeatLocked(xInBuf)) return null
             val primaryFeat = if (hasDynFeat) dynZBuf else anchorZBuf
-            val primaryRes = runHeadLocked(primaryFeat, cx, cy, bw, bh, effScaleZ, roi, useHanning = true)
-                ?: return null
+            val primaryRes = runHeadLocked(
+                primaryFeat, usedCx, usedCy, bw, bh, effScaleZ, roi,
+                useHanning = true, expectedCx = predCx, expectedCy = predCy
+            ) ?: return null
             best = primaryRes
 
             if (hasDynFeat && primaryRes.score < 0.62f) {
-                val anchorRes = runHeadLocked(anchorZBuf, cx, cy, bw, bh, effScaleZ, roi, useHanning = true)
+                val anchorRes = runHeadLocked(
+                    anchorZBuf, usedCx, usedCy, bw, bh, effScaleZ, roi,
+                    useHanning = true, expectedCx = predCx, expectedCy = predCy
+                )
                 if (anchorRes != null && anchorRes.score > primaryRes.score + 0.04f) {
                     best = anchorRes
                     System.arraycopy(anchorZArr, 0, dynZArr, 0, anchorZArr.size)
@@ -188,7 +213,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
         val res = best ?: return null
         if (res.score >= 0.32f) {
-            val jumpDist = hypot((res.box.centerX() - cx).toDouble(), (res.box.centerY() - cy).toDouble()).toFloat()
+            val jumpDist = hypot((res.box.centerX() - predCx).toDouble(), (res.box.centerY() - predCy).toDouble()).toFloat()
             val maxJump = if (isSmallTarget) max(110f, max(bw, bh) * 2.5f) else (max(bw, bh) * 0.85f + 24f)
             if (jumpDist <= maxJump || res.score >= 0.78f) {
                 cx = res.box.centerX()
@@ -234,9 +259,10 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         )
     }
 
-    private fun readGpuPatchBgr255(
+    private fun readGpuPatchBgr255ToBuf(
         gpu: GpuFrameCapture, centerX: Float, centerY: Float, cropSize: Float,
-        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, eraseBandPx: Float, dst: FloatArray
+        outSize: Int, readBuf: ByteBuffer, fallbackBytes: ByteArray,
+        eraseNormBox: RectF?, eraseBandPx: Float, dstBuf: FloatBuffer, fallbackArr: FloatArray
     ) {
         val invW = 1f / gpu.width
         val invH = 1f / gpu.height
@@ -246,16 +272,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val u1 = (centerX + half) * invW
         val v1 = (centerY + half) * invH
         gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox, eraseBandPx)
-        readBuf.get(bytes, 0, bytes.size)
-
-        val plane = outSize * outSize
-        var p = 0
-        for (i in 0 until plane) {
-            dst[i] = (bytes[p + 2].toInt() and 0xFF).toFloat()
-            dst[plane + i] = (bytes[p + 1].toInt() and 0xFF).toFloat()
-            dst[2 * plane + i] = (bytes[p].toInt() and 0xFF).toFloat()
-            p += 4
-        }
+        NativePreproc.convertRgbaToNchwBgr255(readBuf, dstBuf, outSize * outSize, fallbackBytes, fallbackArr)
     }
 
     override fun relock(box: RectF) {
@@ -296,7 +313,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val res = synchronized(sessionLock) {
             probeXInBuf.clear(); probeXInBuf.put(probeXInArr); probeXInBuf.rewind()
             if (!extractSearchFeatLocked(probeXInBuf)) null
-            else runHeadLocked(anchorZBuf, probeCx, probeCy, refW, refH, scaleZ, roi, useHanning = false)
+            else runHeadLocked(anchorZBuf, probeCx, probeCy, refW, refH, scaleZ, roi, useHanning = false, expectedCx = probeCx, expectedCy = probeCy)
         } ?: return null
         val ms = (System.nanoTime() - t0) * 1e-6f
         return VisualTracker.Result(res.box, res.score, ms, res.peakMargin)
@@ -317,7 +334,8 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     private fun runHeadLocked(
         zFeatBuf: FloatBuffer, searchCx: Float, searchCy: Float, refW: Float, refH: Float,
-        scaleZ: Float, roi: RectF, useHanning: Boolean
+        scaleZ: Float, roi: RectF, useHanning: Boolean,
+        expectedCx: Float, expectedCy: Float
     ): VisualTracker.Result? {
         return runCatching {
             zFeatBuf.rewind()
@@ -330,16 +348,6 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
                         val curSizeScaled = szCalc(refW * scaleZ, refH * scaleZ)
                         val curRatio = refW / max(1f, refH)
-
-                        var bestPScore = -1e9f
-                        var bestScore = 0f
-                        var bestPenalty = 1f
-                        var bestGx = 7
-                        var bestGy = 7
-                        var bestPcx = 0f
-                        var bestPcy = 0f
-                        var bestPw = refW * scaleZ
-                        var bestPh = refH * scaleZ
 
                         for (idx in 0 until SCORE_N) {
                             val c0 = clsArr[idx]
@@ -357,41 +365,79 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
                             val pw = max(1f, x2 - x1)
                             val ph = max(1f, y2 - y1)
-                            val pcx = (x1 + x2) * 0.5f
-                            val pcy = (y1 + y2) * 0.5f
+                            pcxGrid[idx] = (x1 + x2) * 0.5f
+                            pcyGrid[idx] = (y1 + y2) * 0.5f
+                            pwGrid[idx] = pw
+                            phGrid[idx] = ph
 
                             val sC = change(szCalc(pw, ph) / curSizeScaled)
                             val rC = change(curRatio / (pw / ph))
                             val penalty = exp((-(rC * sC - 1f) * PENALTY_K).toDouble()).toFloat()
-                            val psc = if (useHanning) {
+                            penaltyGrid[idx] = penalty
+                            pScoreGrid[idx] = if (useHanning) {
                                 penalty * sc * (1f - WINDOW_INFLUENCE) + hanning[idx] * WINDOW_INFLUENCE
                             } else {
                                 sc * (0.7f + 0.3f * penalty)
                             }
+                        }
 
-                            if (psc > bestPScore) {
-                                bestPScore = psc
-                                bestScore = sc
-                                bestPenalty = penalty
-                                bestGx = idx % SCORE_SIZE
-                                bestGy = idx / SCORE_SIZE
-                                bestPcx = pcx
-                                bestPcy = pcy
-                                bestPw = pw
-                                bestPh = ph
+                        // Extract Top-3 non-overlapping local peaks (Chebyshev dist >= 3)
+                        var peakCount = 0
+                        for (k in 0 until 3) {
+                            var bestP = -1e9f
+                            var bestI = -1
+                            for (idx in 0 until SCORE_N) {
+                                val gx = idx % SCORE_SIZE
+                                val gy = idx / SCORE_SIZE
+                                var suppressed = false
+                                for (p in 0 until peakCount) {
+                                    val px = topIdx[p] % SCORE_SIZE
+                                    val py = topIdx[p] / SCORE_SIZE
+                                    if (abs(gx - px) < 3 && abs(gy - py) < 3) {
+                                        suppressed = true
+                                        break
+                                    }
+                                }
+                                if (suppressed) continue
+                                if (pScoreGrid[idx] > bestP) {
+                                    bestP = pScoreGrid[idx]
+                                    bestI = idx
+                                }
+                            }
+                            if (bestI >= 0) {
+                                topIdx[peakCount++] = bestI
+                            } else {
+                                break
                             }
                         }
 
-                        var secondPeak = 0f
-                        for (y in 0 until SCORE_SIZE) {
-                            for (x in 0 until SCORE_SIZE) {
-                                if (abs(x - bestGx) >= 3 || abs(y - bestGy) >= 3) {
-                                    val sc = scoreGrid[y * SCORE_SIZE + x]
-                                    if (sc > secondPeak) secondPeak = sc
+                        var chosenIdx = if (peakCount > 0) topIdx[0] else (SCORE_N / 2)
+                        val primaryScore = scoreGrid[chosenIdx]
+                        val secondPeak = if (peakCount >= 2) scoreGrid[topIdx[1]] else 0f
+                        val peakMargin = primaryScore - secondPeak
+
+                        // Multi-peak kinematic gating on ambiguous distractor scenes
+                        if (useHanning && peakCount >= 2 && peakMargin < 0.16f && secondPeak >= 0.32f) {
+                            val sigma = max(48f, max(refW, refH) * 0.90f)
+                            val inv2Sig2 = 0.5f / (sigma * sigma)
+                            var bestArb = -1e9f
+                            for (p in 0 until peakCount) {
+                                val idx = topIdx[p]
+                                val candCx = searchCx + pcxGrid[idx] / scaleZ
+                                val candCy = searchCy + pcyGrid[idx] / scaleZ
+                                val dx = candCx - expectedCx
+                                val dy = candCy - expectedCy
+                                val kin = exp((-(dx * dx + dy * dy) * inv2Sig2).toDouble()).toFloat()
+                                val arb = scoreGrid[idx] * 0.72f + kin * 0.28f
+                                if (arb > bestArb) {
+                                    bestArb = arb
+                                    chosenIdx = idx
                                 }
                             }
                         }
-                        val peakMargin = bestScore - secondPeak
+
+                        val bestScore = scoreGrid[chosenIdx]
+                        val bestPenalty = penaltyGrid[chosenIdx]
                         val effScore = when {
                             !useHanning && peakMargin < 0.14f -> bestScore * 0.65f
                             useHanning && peakMargin < 0.08f && bestScore < 0.72f -> bestScore * 0.78f
@@ -399,10 +445,10 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
                         }
 
                         val lr = bestPenalty * bestScore * LR
-                        val newW = (refW * (1f - lr) + (bestPw / scaleZ) * lr).coerceIn(10f, roi.width() * 0.92f)
-                        val newH = (refH * (1f - lr) + (bestPh / scaleZ) * lr).coerceIn(10f, roi.height() * 0.92f)
-                        val newCx = (searchCx + bestPcx / scaleZ).coerceIn(roi.left + newW * 0.2f, roi.right - newW * 0.2f)
-                        val newCy = (searchCy + bestPcy / scaleZ).coerceIn(roi.top + newH * 0.2f, roi.bottom - newH * 0.2f)
+                        val newW = (refW * (1f - lr) + (pwGrid[chosenIdx] / scaleZ) * lr).coerceIn(10f, roi.width() * 0.92f)
+                        val newH = (refH * (1f - lr) + (phGrid[chosenIdx] / scaleZ) * lr).coerceIn(10f, roi.height() * 0.92f)
+                        val newCx = (searchCx + pcxGrid[chosenIdx] / scaleZ).coerceIn(roi.left + newW * 0.2f, roi.right - newW * 0.2f)
+                        val newCy = (searchCy + pcyGrid[chosenIdx] / scaleZ).coerceIn(roi.top + newH * 0.2f, roi.bottom - newH * 0.2f)
 
                         VisualTracker.Result(
                             RectF(newCx - newW * 0.5f, newCy - newH * 0.5f, newCx + newW * 0.5f, newCy + newH * 0.5f),

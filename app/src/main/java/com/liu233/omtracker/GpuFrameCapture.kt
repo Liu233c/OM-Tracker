@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.os.Handler
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -16,10 +17,12 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 
 /**
- * OpenGL ES 2.0 headless SurfaceTexture zero-copy screen capture & GPU cropper.
- * - VirtualDisplay renders directly into GPU external texture (zero 7.2MB full-screen CPU copy!).
- * - Fragment shader performs hardware bilinear crop + green/yellow/red bracket erasure in one pass.
- * - Only reads back tiny 128x128 / 256x256 patches (256KB vs 7.2MB -> 96% less CPU memory bandwidth!).
+ * OpenGL ES 3.0 headless SurfaceTexture zero-copy screen capture with Dual-PBO async readback
+ * (with automatic GLES 2.0 fallback):
+ * - VirtualDisplay renders directly into GPU external texture (zero full-screen CPU copy).
+ * - Fragment shader performs hardware bilinear crop + localized green/yellow/red bracket erasure.
+ * - Dual Pixel Buffer Objects (PBOs) eliminate Adreno glReadPixels stalls and feed directly into
+ *   ARM64 NEON JNI via glMapBufferRange (zero intermediate ByteArray/FloatArray copies).
  * All methods MUST be called on the VisionTrack thread (single-thread EGL context).
  */
 class GpuFrameCapture(
@@ -28,7 +31,16 @@ class GpuFrameCapture(
     private val callbackHandler: Handler,
     private val onFrameReady: () -> Unit
 ) {
+    data class PboMeta(
+        var cx: Float = 0f,
+        var cy: Float = 0f,
+        var cropSize: Float = 0f,
+        var valid: Boolean = false
+    )
+
     companion object {
+        private const val EGL_OPENGL_ES3_BIT_KHR = 0x00000040
+
         private const val VERT_SHADER = """
             attribute vec2 aPos;
             attribute vec2 aUv;
@@ -39,7 +51,7 @@ class GpuFrameCapture(
             }
         """
 
-        // Hardware bilinear crop + in-shader self-feedback bracket erasure
+        // Hardware bilinear crop + localized in-shader self-feedback bracket erasure
         private const val FRAG_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
@@ -83,10 +95,9 @@ class GpuFrameCapture(
             }
         """
 
-        // Full-screen quad: note OpenGL glReadPixels reads bottom-to-top, so we flip V (v=0 at bottom, v=1 at top)
-        // to produce top-to-bottom row order matching standard Android Image/Bitmap layout!
+        // Full-screen quad: OpenGL glReadPixels reads bottom-to-top, so v=0 at bottom produces
+        // top-to-bottom row order matching standard Android Image/Bitmap layout.
         private val QUAD_DATA = floatArrayOf(
-            // x,   y,    u,   v
             -1f, -1f,  0f,  0f,
              1f, -1f,  1f,  0f,
             -1f,  1f,  0f,  1f,
@@ -97,6 +108,7 @@ class GpuFrameCapture(
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    var isGles3: Boolean = false; private set
 
     private var program = 0
     private var oesTexId = 0
@@ -104,6 +116,14 @@ class GpuFrameCapture(
     private var fboTexId = 0
     private var fboW = 0
     private var fboH = 0
+
+    // Dual PBO ring for zero-stall GLES 3.0 readback
+    private val pboIds = IntArray(2)
+    private var pboW = 0
+    private var pboH = 0
+    private var pboWriteIdx = 0
+    private val pboMeta = arrayOf(PboMeta(), PboMeta())
+    private var lastPboIssueNs = 0L
 
     private var aPosLoc = 0
     private var aUvLoc = 0
@@ -131,8 +151,40 @@ class GpuFrameCapture(
         val ver = IntArray(2)
         EGL14.eglInitialize(eglDisplay, ver, 0, ver, 1)
 
+        // Prefer GLES 3.0 for Dual-PBO async readback; fall back cleanly to GLES 2.0
+        val cfg3 = chooseConfig(EGL_OPENGL_ES3_BIT_KHR)
+        val cfg = if (cfg3 != null) {
+            val ctx3 = EGL14.eglCreateContext(
+                eglDisplay, cfg3, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0
+            )
+            if (ctx3 != null && ctx3 != EGL14.EGL_NO_CONTEXT) {
+                eglContext = ctx3
+                isGles3 = true
+                cfg3
+            } else {
+                null
+            }
+        } else {
+            null
+        } ?: run {
+            val cfg2 = chooseConfig(EGL14.EGL_OPENGL_ES2_BIT) ?: throw IllegalStateException("No EGLConfig")
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay, cfg2, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
+            )
+            isGles3 = false
+            cfg2
+        }
+
+        val pbAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+        eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, cfg, pbAttribs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+    }
+
+    private fun chooseConfig(renderableBit: Int): EGLConfig? {
         val cfgAttribs = intArrayOf(
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_RENDERABLE_TYPE, renderableBit,
             EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
@@ -142,15 +194,11 @@ class GpuFrameCapture(
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numCfg = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, cfgAttribs, 0, configs, 0, 1, numCfg, 0)
-        val cfg = configs[0] ?: throw IllegalStateException("No EGLConfig")
-
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        eglContext = EGL14.eglCreateContext(eglDisplay, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-
-        val pbAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-        eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, cfg, pbAttribs, 0)
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        return if (EGL14.eglChooseConfig(eglDisplay, cfgAttribs, 0, configs, 0, 1, numCfg, 0) && numCfg[0] > 0) {
+            configs[0]
+        } else {
+            null
+        }
     }
 
     private fun initGl() {
@@ -185,6 +233,10 @@ class GpuFrameCapture(
         GLES20.glGenFramebuffers(1, fbos, 0)
         fboId = fbos[0]
 
+        if (isGles3) {
+            GLES30.glGenBuffers(2, pboIds, 0)
+        }
+
         surfaceTexture = SurfaceTexture(oesTexId).apply {
             setDefaultBufferSize(width, height)
             setOnFrameAvailableListener({ onFrameReady() }, callbackHandler)
@@ -213,21 +265,36 @@ class GpuFrameCapture(
         GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTexId, 0)
     }
 
+    private fun ensurePboSize(w: Int, h: Int) {
+        if (pboW == w && pboH == h) return
+        pboW = w
+        pboH = h
+        val bytes = w * h * 4
+        for (i in 0 until 2) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i])
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, bytes, null, GLES30.GL_STREAM_READ)
+            pboMeta[i].valid = false
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        pboWriteIdx = 0
+        lastPboIssueNs = 0L
+    }
+
+    fun resetPbo() {
+        pboMeta[0].valid = false
+        pboMeta[1].valid = false
+        lastPboIssueNs = 0L
+    }
+
     fun updateFrame() {
         surfaceTexture.updateTexImage()
         surfaceTexture.getTransformMatrix(stMatrix)
     }
 
-    /**
-     * Render normalized screen region [u0, v0, u1, v1] into (outW x outH) RGBA ByteBuffer via GPU.
-     * Output rows are ordered top-to-bottom (standard Android image layout).
-     */
-    fun readRegionRgba(
+    private fun renderCropToFbo(
         u0: Float, v0: Float, u1: Float, v1: Float,
         outW: Int, outH: Int,
-        outBuf: ByteBuffer,
-        eraseNormBox: RectF? = null,
-        eraseBandPx: Float = 14f
+        eraseNormBox: RectF?, eraseBandPx: Float
     ) {
         ensureFboSize(outW, outH)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
@@ -256,15 +323,107 @@ class GpuFrameCapture(
         GLES20.glVertexAttribPointer(aUvLoc, 2, GLES20.GL_FLOAT, false, 16, quadBuf)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
 
+    /**
+     * Synchronous one-shot readback into caller Direct ByteBuffer (for init, Z-template, async snapshot).
+     */
+    fun readRegionRgba(
+        u0: Float, v0: Float, u1: Float, v1: Float,
+        outW: Int, outH: Int,
+        outBuf: ByteBuffer,
+        eraseNormBox: RectF? = null,
+        eraseBandPx: Float = 14f
+    ) {
+        renderCropToFbo(u0, v0, u1, v1, outW, outH, eraseNormBox, eraseBandPx)
+        if (isGles3) GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         outBuf.clear()
         GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, outBuf)
         outBuf.rewind()
     }
 
+    /**
+     * Dual-PBO hot-path tracking crop readback:
+     * - When running at high FPS (allowPipeline=true & prev frame <= 24ms old), overlaps current GPU DMA
+     *   with reading the already-completed alternate PBO (zero GPU pipeline stall!).
+     * - When pacing at 30fps or priming the first frame, alternates PBO slots and maps immediately
+     *   so there is zero extra frame latency while still avoiding buffer-in-use hazards & extra copies.
+     * Invokes [consumer] with the mapped Direct ByteBuffer and the exact (cx, cy, cropSize) that produced it.
+     */
+    fun readTrackingPatchPbo(
+        cx: Float, cy: Float, cropSize: Float,
+        outSize: Int,
+        eraseNormBox: RectF?,
+        eraseBandPx: Float,
+        allowPipeline: Boolean,
+        fallbackBuf: ByteBuffer,
+        consumer: (rgbaBuf: ByteBuffer, metaCx: Float, metaCy: Float, metaCropSize: Float) -> Unit
+    ) {
+        val invW = 1f / width
+        val invH = 1f / height
+        val half = cropSize * 0.5f
+        val u0 = (cx - half) * invW
+        val v0 = (cy - half) * invH
+        val u1 = (cx + half) * invW
+        val v1 = (cy + half) * invH
+
+        if (!isGles3 || pboIds[0] == 0) {
+            readRegionRgba(u0, v0, u1, v1, outSize, outSize, fallbackBuf, eraseNormBox, eraseBandPx)
+            consumer(fallbackBuf, cx, cy, cropSize)
+            return
+        }
+
+        ensurePboSize(outSize, outSize)
+        val bytes = outSize * outSize * 4
+        val nowNs = System.nanoTime()
+        val readIdx = 1 - pboWriteIdx
+        val canOverlap = allowPipeline && pboMeta[readIdx].valid &&
+            lastPboIssueNs != 0L && (nowNs - lastPboIssueNs) <= 24_000_000L
+
+        // 1. Render current crop into FBO and kick off async GPU DMA into pboIds[pboWriteIdx]
+        renderCropToFbo(u0, v0, u1, v1, outSize, outSize, eraseNormBox, eraseBandPx)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboWriteIdx])
+        GLES30.glReadPixels(0, 0, outSize, outSize, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, 0)
+        pboMeta[pboWriteIdx].apply {
+            this.cx = cx
+            this.cy = cy
+            this.cropSize = cropSize
+            this.valid = true
+        }
+        lastPboIssueNs = nowNs
+
+        // 2. Choose which PBO to map: previous ready slot (zero-stall overlap) or current slot (zero-latency)
+        val mapIdx = if (canOverlap) readIdx else pboWriteIdx
+        if (!canOverlap) {
+            pboMeta[readIdx].valid = false
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[mapIdx])
+        val mapped = GLES30.glMapBufferRange(
+            GLES30.GL_PIXEL_PACK_BUFFER, 0, bytes, GLES30.GL_MAP_READ_BIT
+        ) as? ByteBuffer
+        if (mapped != null) {
+            val m = pboMeta[mapIdx]
+            consumer(mapped, m.cx, m.cy, m.cropSize)
+            GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+        } else {
+            // Defensive fallback if GPU driver refuses mapping
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            fallbackBuf.clear()
+            GLES20.glReadPixels(0, 0, outSize, outSize, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, fallbackBuf)
+            fallbackBuf.rewind()
+            consumer(fallbackBuf, cx, cy, cropSize)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        pboWriteIdx = 1 - pboWriteIdx
+    }
+
     fun release() {
         runCatching { surface.release() }
         runCatching { surfaceTexture.release() }
+        if (isGles3 && pboIds[0] != 0) {
+            GLES30.glDeleteBuffers(2, pboIds, 0)
+            pboIds[0] = 0; pboIds[1] = 0
+        }
         if (fboId != 0) { GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0); fboId = 0 }
         if (oesTexId != 0) { GLES20.glDeleteTextures(2, intArrayOf(oesTexId, fboTexId), 0); oesTexId = 0; fboTexId = 0 }
         if (program != 0) { GLES20.glDeleteProgram(program); program = 0 }

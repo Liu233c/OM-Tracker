@@ -16,7 +16,10 @@ interface VisualTracker {
         eraseNormBox: RectF? = null,
         eraseBandPx: Float = 14f,
         searchScaleMul: Float = 1.0f,
-        anchorAppSim: Float = 1.0f
+        anchorAppSim: Float = 1.0f,
+        predDx: Float = 0f,
+        predDy: Float = 0f,
+        allowPboPipeline: Boolean = false
     ): Result?
 
     /**
