@@ -116,7 +116,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         cy = initBox.centerY().coerceIn(roi.top, roi.bottom)
 
         return synchronized(sessionLock) {
-            if (!extractTemplateFromGpuLocked(gpu, null, cx, cy, bw, bh, anchorZArr, anchorZBuf)) {
+            if (!extractTemplateFromGpuLocked(gpu, null, 14f, cx, cy, bw, bh, anchorZArr, anchorZBuf)) {
                 false
             } else {
                 System.arraycopy(anchorZArr, 0, dynZArr, 0, anchorZArr.size)
@@ -130,14 +130,14 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     private fun extractTemplateFromGpuLocked(
-        gpu: GpuFrameCapture, eraseNormBox: RectF?,
+        gpu: GpuFrameCapture, eraseNormBox: RectF?, eraseBandPx: Float,
         tcx: Float, tcy: Float, tbw: Float, tbh: Float, dstArr: FloatArray, dstBuf: FloatBuffer
     ): Boolean {
         val ctxAmt = if (isSmallTarget) 0.35f else CONTEXT_AMOUNT
         val wz = tbw + ctxAmt * (tbw + tbh)
         val hz = tbh + ctxAmt * (tbw + tbh)
         val sz = max(14f, round(sqrt((wz * hz).toDouble())).toFloat())
-        readGpuPatchBgr255(gpu, tcx, tcy, sz, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, zInArr)
+        readGpuPatchBgr255(gpu, tcx, tcy, sz, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, zInArr)
         zInBuf.clear(); zInBuf.put(zInArr); zInBuf.rewind()
         return runCatching {
             OnnxTensor.createTensor(env, zInBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { t ->
@@ -151,7 +151,8 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     override fun trackFromGpu(
-        gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, searchScaleMul: Float, anchorAppSim: Float
+        gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, eraseBandPx: Float,
+        searchScaleMul: Float, anchorAppSim: Float
     ): VisualTracker.Result? {
         if (!initialized) return null
         val t0 = System.nanoTime()
@@ -162,7 +163,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val sx = max(if (isSmallTarget) 140f else 32f, sz * (X_SIZE.toFloat() / Z_SIZE.toFloat()))
         val effScaleZ = X_SIZE / sx
 
-        readGpuPatchBgr255(gpu, cx, cy, sx, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, xInArr)
+        readGpuPatchBgr255(gpu, cx, cy, sx, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, eraseBandPx, xInArr)
 
         var best: VisualTracker.Result?
         synchronized(sessionLock) {
@@ -215,7 +216,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
                 val scaleRatio = (bw * bh) / max(1f, initBw * initBh)
                 if (scaleRatio in 0.50f..2.0f) {
                     synchronized(sessionLock) {
-                        if (extractTemplateFromGpuLocked(gpu, eraseNormBox, cx, cy, bw, bh, dynZArr, dynZBuf)) {
+                        if (extractTemplateFromGpuLocked(gpu, eraseNormBox, eraseBandPx, cx, cy, bw, bh, dynZArr, dynZBuf)) {
                             hasDynFeat = true
                         }
                     }
@@ -235,7 +236,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     private fun readGpuPatchBgr255(
         gpu: GpuFrameCapture, centerX: Float, centerY: Float, cropSize: Float,
-        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, dst: FloatArray
+        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, eraseBandPx: Float, dst: FloatArray
     ) {
         val invW = 1f / gpu.width
         val invH = 1f / gpu.height
@@ -244,7 +245,7 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val v0 = (centerY - half) * invH
         val u1 = (centerX + half) * invW
         val v1 = (centerY + half) * invH
-        gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox)
+        gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox, eraseBandPx)
         readBuf.get(bytes, 0, bytes.size)
 
         val plane = outSize * outSize
@@ -255,33 +256,6 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
             dst[2 * plane + i] = (bytes[p].toInt() and 0xFF).toFloat()
             p += 4
         }
-    }
-
-    override fun init(
-        rgba: ByteBuffer, imgW: Int, imgH: Int, rowStride: Int, pixelStride: Int,
-        initBox: RectF, roi: RectF
-    ): Boolean {
-        bw = max(8f, initBox.width())
-        bh = max(8f, initBox.height())
-        initBw = bw
-        initBh = bh
-        isSmallTarget = sqrt((bw * bh).toDouble()).toFloat() < 64f
-        cx = initBox.centerX().coerceIn(roi.left, roi.right)
-        cy = initBox.centerY().coerceIn(roi.top, roi.bottom)
-
-        val ok = synchronized(sessionLock) {
-            if (!extractTemplateFeatLocked(rgba, rowStride, pixelStride, roi, null, cx, cy, bw, bh, anchorZArr, anchorZBuf)) {
-                false
-            } else {
-                System.arraycopy(anchorZArr, 0, dynZArr, 0, anchorZArr.size)
-                dynZBuf.clear(); dynZBuf.put(dynZArr); dynZBuf.rewind()
-                hasDynFeat = false
-                stableHighConfFrames = 0
-                initialized = true
-                true
-            }
-        }
-        return ok
     }
 
     override fun relock(box: RectF) {
@@ -297,111 +271,11 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         }
     }
 
-    private fun extractTemplateFeatLocked(
-        rgba: ByteBuffer, rowStride: Int, pixelStride: Int, roi: RectF, eraseBox: RectF?,
-        tcx: Float, tcy: Float, tbw: Float, tbh: Float, dstArr: FloatArray, dstBuf: FloatBuffer
-    ): Boolean {
-        val ctxAmt = if (isSmallTarget) 0.35f else CONTEXT_AMOUNT
-        val wz = tbw + ctxAmt * (tbw + tbh)
-        val hz = tbh + ctxAmt * (tbw + tbh)
-        val sz = max(14f, round(sqrt((wz * hz).toDouble())).toFloat())
-        cropBgr255Bilinear(rgba, rowStride, pixelStride, roi, eraseBox, tcx, tcy, sz, Z_SIZE, zInArr)
-        zInBuf.clear(); zInBuf.put(zInArr); zInBuf.rewind()
-        return runCatching {
-            OnnxTensor.createTensor(env, zInBuf, longArrayOf(1, 3, Z_SIZE.toLong(), Z_SIZE.toLong())).use { t ->
-                backbone.run(mapOf("input" to t)).use { res ->
-                    (res[0] as OnnxTensor).floatBuffer.get(dstArr)
-                    dstBuf.clear(); dstBuf.put(dstArr); dstBuf.rewind()
-                    true
-                }
-            }
-        }.getOrDefault(false)
-    }
-
-    private fun trackCpuUnused(
-        rgba: ByteBuffer, imgW: Int, imgH: Int, rowStride: Int, pixelStride: Int,
-        roi: RectF, eraseOverlayBox: RectF?, searchScaleMul: Float, anchorAppSim: Float
-    ): VisualTracker.Result? {
-        if (!initialized) return null
-        val t0 = System.nanoTime()
-
-        val wz = bw + CONTEXT_AMOUNT * (bw + bh)
-        val hz = bh + CONTEXT_AMOUNT * (bw + bh)
-        val sz = max(16f, sqrt((wz * hz).toDouble()).toFloat()) * searchScaleMul
-        val scaleZ = Z_SIZE / sz
-        val sx = max(if (isSmallTarget) 140f else 32f, sz * (X_SIZE.toFloat() / Z_SIZE.toFloat()))
-        val effScaleZ = X_SIZE / sx
-
-        cropBgr255Bilinear(rgba, rowStride, pixelStride, roi, eraseOverlayBox, cx, cy, sx, X_SIZE, xInArr)
-
-        var best: VisualTracker.Result?
-        synchronized(sessionLock) {
-            xInBuf.clear(); xInBuf.put(xInArr); xInBuf.rewind()
-            if (!extractSearchFeatLocked(xInBuf)) return null
-            val primaryFeat = if (hasDynFeat) dynZBuf else anchorZBuf
-            val primaryRes = runHeadLocked(primaryFeat, cx, cy, bw, bh, effScaleZ, roi, useHanning = true)
-                ?: return null
-            best = primaryRes
-
-            if (hasDynFeat && primaryRes.score < 0.62f) {
-                val anchorRes = runHeadLocked(anchorZBuf, cx, cy, bw, bh, effScaleZ, roi, useHanning = true)
-                if (anchorRes != null && anchorRes.score > primaryRes.score + 0.04f) {
-                    best = anchorRes
-                    System.arraycopy(anchorZArr, 0, dynZArr, 0, anchorZArr.size)
-                    dynZBuf.clear(); dynZBuf.put(dynZArr); dynZBuf.rewind()
-                    hasDynFeat = false
-                    stableHighConfFrames = 0
-                }
-            }
-        }
-
-        val res = best ?: return null
-        if (res.score >= 0.32f) {
-            val jumpDist = hypot((res.box.centerX() - cx).toDouble(), (res.box.centerY() - cy).toDouble()).toFloat()
-            val maxJump = if (isSmallTarget) max(110f, max(bw, bh) * 2.5f) else (max(bw, bh) * 0.85f + 24f)
-            if (jumpDist <= maxJump || res.score >= 0.78f) {
-                cx = res.box.centerX()
-                cy = res.box.centerY()
-                if (res.score >= 0.52f) {
-                    val initAspect = initBw / max(1f, initBh)
-                    val minScale = if (isSmallTarget) 0.75f else 0.45f
-                    val maxScale = if (isSmallTarget) 1.35f else 2.1f
-                    val targetW = res.box.width().coerceIn(bw * 0.93f, bw * 1.07f)
-                        .coerceIn(initBw * minScale, initBw * maxScale)
-                    val targetH = res.box.height().coerceIn(bh * 0.93f, bh * 1.07f)
-                        .coerceIn(initBh * minScale, initBh * maxScale)
-                    val candAspect = targetW / max(1f, targetH)
-                    if (candAspect in (initAspect * 0.72f)..(initAspect * 1.38f)) {
-                        bw = bw * 0.88f + targetW * 0.12f
-                        bh = bh * 0.88f + targetH * 0.12f
-                    }
-                }
-            }
-        }
-
-        // Guarded dual-template online update
-        if (!isSmallTarget && res.score >= 0.85f && res.peakMargin >= 0.24f && anchorAppSim >= 0.64f) {
-            stableHighConfFrames++
-            if (stableHighConfFrames >= DYN_UPDATE_STABLE_FRAMES) {
-                val scaleRatio = (bw * bh) / max(1f, initBw * initBh)
-                if (scaleRatio in 0.50f..2.0f) {
-                    synchronized(sessionLock) {
-                        if (extractTemplateFeatLocked(rgba, rowStride, pixelStride, roi, eraseOverlayBox, cx, cy, bw, bh, dynZArr, dynZBuf)) {
-                            hasDynFeat = true
-                        }
-                    }
-                }
-                stableHighConfFrames = 0
-            }
-        } else {
-            stableHighConfFrames = 0
-        }
-
-        val ms = (System.nanoTime() - t0) * 1e-6f
-        return VisualTracker.Result(
-            RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f),
-            res.score, ms, res.peakMargin
-        )
+    override fun softAdjust(box: RectF) {
+        cx = box.centerX()
+        cy = box.centerY()
+        bw = max(8f, box.width())
+        bh = max(8f, box.height())
     }
 
     override fun probeAt(
@@ -412,9 +286,10 @@ class NanoTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val t0 = System.nanoTime()
         val refW = if (probeW > 8f) probeW else initBw
         val refH = if (probeH > 8f) probeH else initBh
-        val wz = refW + CONTEXT_AMOUNT * (refW + refH)
-        val hz = refH + CONTEXT_AMOUNT * (refW + refH)
-        val sz = max(24f, sqrt((wz * hz).toDouble()).toFloat())
+        val ctxAmt = if (isSmallTarget) 0.35f else CONTEXT_AMOUNT
+        val wz = refW + ctxAmt * (refW + refH)
+        val hz = refH + ctxAmt * (refW + refH)
+        val sz = max(if (isSmallTarget) 14f else 24f, sqrt((wz * hz).toDouble()).toFloat())
         val scaleZ = Z_SIZE / sz
         val sx = sz * (X_SIZE.toFloat() / Z_SIZE.toFloat())
         cropBgr255Bilinear(rgba, rowStride, pixelStride, roi, null, probeCx, probeCy, sx, X_SIZE, probeXInArr)

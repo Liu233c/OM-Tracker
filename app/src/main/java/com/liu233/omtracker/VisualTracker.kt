@@ -8,17 +8,13 @@ interface VisualTracker {
 
     val name: String
 
-    fun init(
-        rgba: ByteBuffer, imgW: Int, imgH: Int, rowStride: Int, pixelStride: Int,
-        initBox: RectF, roi: RectF
-    ): Boolean
-
     fun initFromGpu(gpu: GpuFrameCapture, initBox: RectF, roi: RectF): Boolean
 
     fun trackFromGpu(
         gpu: GpuFrameCapture,
         roi: RectF,
         eraseNormBox: RectF? = null,
+        eraseBandPx: Float = 14f,
         searchScaleMul: Float = 1.0f,
         anchorAppSim: Float = 1.0f
     ): Result?
@@ -31,7 +27,11 @@ interface VisualTracker {
         probeCx: Float, probeCy: Float, probeW: Float, probeH: Float, roi: RectF
     ): Result?
 
+    /** Hard relock after target loss (resets dynamic template back to anchor). */
     fun relock(box: RectF)
+
+    /** Gentle box calibration (e.g. class-matched detector assist) without resetting dynamic template. */
+    fun softAdjust(box: RectF)
 
     fun close()
 }

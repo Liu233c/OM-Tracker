@@ -67,12 +67,16 @@ class GpuFrameCapture(
                 vec2 uv = clamp(uCropRect.xy + vUv * uCropRect.zw, vec2(0.0), vec2(1.0));
                 vec4 col = sampleScreen(uv);
                 if (uEraseBox.z > 0.0) {
-                    bool nearH = (abs(uv.y - uEraseBox.y) <= uEraseBand.y) || (abs(uv.y - uEraseBox.w) <= uEraseBand.y);
-                    bool nearV = (abs(uv.x - uEraseBox.x) <= uEraseBand.x) || (abs(uv.x - uEraseBox.z) <= uEraseBand.x);
-                    if ((nearH || nearV) && isBracketColor(col.rgb)) {
-                        float cx = 0.5 * (uEraseBox.x + uEraseBox.z);
-                        float shiftU = (uv.x < cx) ? (uEraseBand.x * 1.25) : (-uEraseBand.x * 1.25);
-                        col = sampleScreen(uv + vec2(shiftU, 0.0));
+                    bool inBoxX = (uv.x >= uEraseBox.x - uEraseBand.x) && (uv.x <= uEraseBox.z + uEraseBand.x);
+                    bool inBoxY = (uv.y >= uEraseBox.y - uEraseBand.y) && (uv.y <= uEraseBox.w + uEraseBand.y);
+                    bool nearTop = inBoxX && (abs(uv.y - uEraseBox.y) <= uEraseBand.y);
+                    bool nearBot = inBoxX && (abs(uv.y - uEraseBox.w) <= uEraseBand.y);
+                    bool nearLeft = inBoxY && (abs(uv.x - uEraseBox.x) <= uEraseBand.x);
+                    bool nearRight = inBoxY && (abs(uv.x - uEraseBox.z) <= uEraseBand.x);
+                    if ((nearTop || nearBot || nearLeft || nearRight) && isBracketColor(col.rgb)) {
+                        float shiftU = nearLeft ? (uEraseBand.x * 1.35) : (nearRight ? (-uEraseBand.x * 1.35) : 0.0);
+                        float shiftV = nearTop ? (uEraseBand.y * 1.35) : (nearBot ? (-uEraseBand.y * 1.35) : 0.0);
+                        col = sampleScreen(uv + vec2(shiftU, shiftV));
                     }
                 }
                 gl_FragColor = col;
@@ -222,7 +226,8 @@ class GpuFrameCapture(
         u0: Float, v0: Float, u1: Float, v1: Float,
         outW: Int, outH: Int,
         outBuf: ByteBuffer,
-        eraseNormBox: RectF? = null
+        eraseNormBox: RectF? = null,
+        eraseBandPx: Float = 14f
     ) {
         ensureFboSize(outW, outH)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
@@ -236,7 +241,7 @@ class GpuFrameCapture(
         GLES20.glUniform4f(uCropRectLoc, u0, v0, u1 - u0, v1 - v0)
         if (eraseNormBox != null && !eraseNormBox.isEmpty) {
             GLES20.glUniform4f(uEraseBoxLoc, eraseNormBox.left, eraseNormBox.top, eraseNormBox.right, eraseNormBox.bottom)
-            GLES20.glUniform2f(uEraseBandLoc, 10f / width, 10f / height)
+            GLES20.glUniform2f(uEraseBandLoc, eraseBandPx / width, eraseBandPx / height)
         } else {
             GLES20.glUniform4f(uEraseBoxLoc, 0f, 0f, -1f, 0f)
             GLES20.glUniform2f(uEraseBandLoc, 0f, 0f)

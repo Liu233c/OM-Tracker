@@ -11,10 +11,10 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Universal zero-shot deep semantic ReID using DINOv2-Small INT8 (dinov2_small_int8.onnx).
- * Extracts a 384-dim L2-normalized [CLS] visual embedding for ANY arbitrary object,
+ * Universal zero-shot deep semantic ReID using MobileNetV3-Small INT8 (mobilenetv3_small_int8.onnx).
+ * Extracts an L2-normalized visual embedding for ANY arbitrary object,
  * resilient to rotation, lighting changes, and scale shifts.
- * Runs asynchronously on ReDetectWorker / NPU so it never blocks 30fps tracking.
+ * Runs asynchronously on ReDetectWorker so it never blocks 30/60fps tracking.
  */
 class DeepReIdMatcher(ctx: Context, useNpu: Boolean) {
     companion object {
@@ -140,13 +140,11 @@ class DeepReIdMatcher(ctx: Context, useNpu: Boolean) {
             return runCatching {
                 OnnxTensor.createTensor(env, inputBuf, longArrayOf(1, 3, IN_SIZE.toLong(), IN_SIZE.toLong())).use { t ->
                     s.run(mapOf(inputName to t)).use { res ->
-                        // DINOv2 outputs: [0] last_hidden_state [1, 257, 384] or [1] pooler_output [1, 384]
-                        // The first 384 floats of last_hidden_state IS the [CLS] token!
                         val outTensor = (if (res.size() > 1) res[1] else res[0]) as OnnxTensor
-                        val shape = outTensor.info.shape
-                        val dim = shape.last().toInt().coerceIn(64, 1024)
-                        val emb = FloatArray(dim)
                         val fb = outTensor.floatBuffer
+                        val dim = fb.remaining().coerceIn(64, 1024)
+                        if (fb.remaining() < dim) return@use null
+                        val emb = FloatArray(dim)
                         fb.get(emb, 0, dim)
                         var sumSq = 0f
                         for (v in emb) sumSq += v * v

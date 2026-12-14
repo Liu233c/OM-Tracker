@@ -15,6 +15,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("MissingPermission")
 class GimbalBleClient private constructor(private val ctx: Context) {
@@ -70,6 +71,8 @@ class GimbalBleClient private constructor(private val ctx: Context) {
 
     private val seqGen = AtomicInteger(1)
     private val txQueue = ConcurrentLinkedQueue<ByteArray>()
+    // Conflated single-slot buffer for high-rate 30Hz VOT tracking boxes (never accumulates stale lag!)
+    private val latestVotFrame = AtomicReference<ByteArray?>(null)
     private val txInFlight = AtomicBoolean(false)
     private val txWatchdog = Runnable {
         txInFlight.set(false)
@@ -147,13 +150,14 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         }
     }
 
-    fun connect(device: BluetoothDevice) {
+    fun connect(device: BluetoothDevice, fallbackName: String? = null) {
         stopScan()
         disconnect()
         rxLen = 0
         txQueue.clear()
+        latestVotFrame.set(null)
         txInFlight.set(false)
-        deviceName = device.name ?: "Osmo Mobile"
+        deviceName = device.name?.takeIf { it.isNotBlank() } ?: fallbackName ?: "Osmo Mobile"
         deviceAddress = device.address
         updateState("正在连接 $deviceName", false, 23)
         gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -163,21 +167,47 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         }
     }
 
+    fun connectByAddress(address: String, fallbackName: String? = null): Boolean {
+        val adp = adapter ?: return false
+        if (!adp.isEnabled || address.isBlank()) return false
+        val dev = runCatching { adp.getRemoteDevice(address) }.getOrNull() ?: return false
+        connect(dev, fallbackName)
+        return true
+    }
+
     fun disconnect() {
         isReady = false
         ioHandler.removeCallbacks(keepaliveTask)
         ioHandler.removeCallbacks(txWatchdog)
         txQueue.clear()
+        latestVotFrame.set(null)
         txInFlight.set(false)
-        runCatching {
-            gatt?.disconnect()
-            gatt?.close()
-        }
+        val oldGatt = gatt
         gatt = null
         charWrite = null
         charNotify = null
         charSvcChg = null
+        runCatching {
+            oldGatt?.disconnect()
+            oldGatt?.close()
+        }
         updateState("未连接", false, 23)
+    }
+
+    private fun cleanupGattOnDrop(g: BluetoothGatt, reason: String) {
+        ioHandler.removeCallbacks(keepaliveTask)
+        ioHandler.removeCallbacks(txWatchdog)
+        txQueue.clear()
+        latestVotFrame.set(null)
+        txInFlight.set(false)
+        if (gatt === g) {
+            gatt = null
+            charWrite = null
+            charNotify = null
+            charSvcChg = null
+        }
+        runCatching { g.close() }
+        updateState(reason, false, 23)
     }
 
     private fun updateState(st: String, rdy: Boolean, mtu: Int) {
@@ -193,9 +223,12 @@ class GimbalBleClient private constructor(private val ctx: Context) {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) {
+                runCatching { g.close() }
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                ioHandler.removeCallbacks(keepaliveTask)
-                updateState("连接异常($status)", false, currentMtu)
+                cleanupGattOnDrop(g, "连接异常($status)")
                 return
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -203,18 +236,18 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 refreshGattCache(g)
                 if (!g.requestMtu(517)) g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                ioHandler.removeCallbacks(keepaliveTask)
-                updateState("已断开", false, 23)
+                cleanupGattOnDrop(g, "已断开")
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             updateState("MTU=$mtu 发现服务...", false, mtu)
             g.discoverServices()
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) return
+            if (g !== gatt || status != BluetoothGatt.GATT_SUCCESS) return
             val svc = g.getService(UUID_SERVICE_MAIN)
             if (svc == null) {
                 updateState("非兼容云台设备(无FFF0)", false, currentMtu)
@@ -283,10 +316,22 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     }
 
     fun sendVotBox(valid: Boolean, cx: Float, cy: Float, w: Float, h: Float) {
-        if (!isReady) return
+        if (!isReady || gatt == null || charWrite == null) return
         val tsUs = System.currentTimeMillis() * 1000L
         val pay = BleDuml.buildVotPayload(tsUs, 720, 1280, valid, cx, cy, w, h)
-        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x23, 0x09, pay)
+        if (valid) {
+            // Latest-only conflated slot: guarantees zero queued stale tracking coordinates!
+            val seq = seqGen.getAndIncrement() and 0xFFFF
+            val raw = BleDuml.Frame(
+                BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, seq, BleDuml.CMD_REQ, 0x23, 0x09, pay
+            ).encode()
+            latestVotFrame.set(raw)
+            ioHandler.post { drainTxQueue() }
+        } else {
+            // Stop/invalid signals clear any pending valid box and enqueue reliably
+            latestVotFrame.set(null)
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x23, 0x09, pay)
+        }
     }
 
     /**
@@ -379,7 +424,8 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         val ch = charWrite ?: return
         if (!isReady) return
         if (!txInFlight.compareAndSet(false, true)) return
-        val raw = txQueue.poll()
+        // Control/stop frames take priority; otherwise pop the single latest VOT tracking box
+        val raw = txQueue.poll() ?: latestVotFrame.getAndSet(null)
         if (raw == null) {
             txInFlight.set(false)
             return

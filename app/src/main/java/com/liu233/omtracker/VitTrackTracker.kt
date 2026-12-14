@@ -129,7 +129,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
         val zFac = if (isSmallTarget) 1.6f else Z_FACTOR
         val cropSize = max(14f, ceil(baseSize) * zFac)
-        readGpuPatchNormalized(gpu, cx, cy, cropSize, Z_SIZE, gpuZBuf, gpuZBytes, null, anchorArr)
+        readGpuPatchNormalized(gpu, cx, cy, cropSize, Z_SIZE, gpuZBuf, gpuZBytes, null, 14f, anchorArr)
         synchronized(sessionLock) {
             anchorBuf.clear(); anchorBuf.put(anchorArr); anchorBuf.rewind()
             System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
@@ -142,7 +142,8 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
     }
 
     override fun trackFromGpu(
-        gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, searchScaleMul: Float, anchorAppSim: Float
+        gpu: GpuFrameCapture, roi: RectF, eraseNormBox: RectF?, eraseBandPx: Float,
+        searchScaleMul: Float, anchorAppSim: Float
     ): VisualTracker.Result? {
         if (!initialized) return null
         val t0 = System.nanoTime()
@@ -150,7 +151,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val minCrop = if (isSmallTarget) 140f else 32f
         val xFac = if (isSmallTarget) 4.8f else X_FACTOR
         val cropSize = max(minCrop, ceil(sqrt((bw * bh).toDouble())).toFloat() * xFac * searchScaleMul)
-        readGpuPatchNormalized(gpu, cx, cy, cropSize, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, searchArr)
+        readGpuPatchNormalized(gpu, cx, cy, cropSize, X_SIZE, gpuXBuf, gpuXBytes, eraseNormBox, eraseBandPx, searchArr)
 
         var best: VisualTracker.Result?
         synchronized(sessionLock) {
@@ -206,7 +207,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
                 val scaleRatio = (bw * bh) / max(1f, initBw * initBh)
                 if (scaleRatio in 0.50f..2.0f) {
                     val zCrop = max(16f, ceil(sqrt((bw * bh).toDouble())).toFloat() * Z_FACTOR)
-                    readGpuPatchNormalized(gpu, cx, cy, zCrop, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, dynArr)
+                    readGpuPatchNormalized(gpu, cx, cy, zCrop, Z_SIZE, gpuZBuf, gpuZBytes, eraseNormBox, eraseBandPx, dynArr)
                     synchronized(sessionLock) {
                         dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
                         hasDynTemplate = true
@@ -227,7 +228,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
 
     private fun readGpuPatchNormalized(
         gpu: GpuFrameCapture, centerX: Float, centerY: Float, cropSize: Float,
-        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, dst: FloatArray
+        outSize: Int, readBuf: ByteBuffer, bytes: ByteArray, eraseNormBox: RectF?, eraseBandPx: Float, dst: FloatArray
     ) {
         val invW = 1f / gpu.width
         val invH = 1f / gpu.height
@@ -236,7 +237,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val v0 = (centerY - half) * invH
         val u1 = (centerX + half) * invW
         val v1 = (centerY + half) * invH
-        gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox)
+        gpu.readRegionRgba(u0, v0, u1, v1, outSize, outSize, readBuf, eraseNormBox, eraseBandPx)
         readBuf.get(bytes, 0, bytes.size)
 
         val plane = outSize * outSize
@@ -253,33 +254,6 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         }
     }
 
-    override fun init(
-        rgba: ByteBuffer, imgW: Int, imgH: Int, rowStride: Int, pixelStride: Int,
-        initBox: RectF, roi: RectF
-    ): Boolean {
-        bw = max(8f, initBox.width())
-        bh = max(8f, initBox.height())
-        initBw = bw
-        initBh = bh
-        val baseSize = sqrt((bw * bh).toDouble()).toFloat()
-        isSmallTarget = baseSize < 64f
-        cx = initBox.centerX().coerceIn(roi.left, roi.right)
-        cy = initBox.centerY().coerceIn(roi.top, roi.bottom)
-
-        val zFac = if (isSmallTarget) 1.6f else Z_FACTOR
-        val cropSize = max(14f, ceil(baseSize) * zFac)
-        cropRgbBilinear(rgba, rowStride, pixelStride, roi, null, cx, cy, cropSize, Z_SIZE, anchorArr)
-        synchronized(sessionLock) {
-            anchorBuf.clear(); anchorBuf.put(anchorArr); anchorBuf.rewind()
-            System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
-            dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
-            hasDynTemplate = false
-            stableHighConfFrames = 0
-            initialized = true
-        }
-        return true
-    }
-
     override fun relock(box: RectF) {
         synchronized(sessionLock) {
             cx = box.centerX()
@@ -293,90 +267,11 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         }
     }
 
-    private fun trackCpuUnused(
-        rgba: ByteBuffer, imgW: Int, imgH: Int, rowStride: Int, pixelStride: Int,
-        roi: RectF, eraseOverlayBox: RectF?, searchScaleMul: Float, anchorAppSim: Float
-    ): VisualTracker.Result? {
-        if (!initialized) return null
-        val t0 = System.nanoTime()
-
-        val minCrop = if (isSmallTarget) 140f else 32f
-        val xFac = if (isSmallTarget) 4.8f else X_FACTOR
-        val cropSize = max(minCrop, ceil(sqrt((bw * bh).toDouble())).toFloat() * xFac * searchScaleMul)
-        cropRgbBilinear(rgba, rowStride, pixelStride, roi, eraseOverlayBox, cx, cy, cropSize, X_SIZE, searchArr)
-
-        var best: VisualTracker.Result?
-        synchronized(sessionLock) {
-            searchBuf.clear(); searchBuf.put(searchArr); searchBuf.rewind()
-            val primaryTpl = if (hasDynTemplate) dynBuf else anchorBuf
-            val primaryRes = runInferenceLocked(primaryTpl, searchBuf, cx, cy, cropSize, roi, useHanning = true)
-                ?: return null
-            best = primaryRes
-
-            // Cross-verify against immutable anchor if dynamic template confidence dips
-            if (hasDynTemplate && primaryRes.score < 0.62f) {
-                val anchorRes = runInferenceLocked(anchorBuf, searchBuf, cx, cy, cropSize, roi, useHanning = true)
-                if (anchorRes != null && anchorRes.score > primaryRes.score + 0.04f) {
-                    best = anchorRes
-                    System.arraycopy(anchorArr, 0, dynArr, 0, anchorArr.size)
-                    dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
-                    hasDynTemplate = false
-                    stableHighConfFrames = 0
-                }
-            }
-        }
-
-        val res = best ?: return null
-        val score = res.score
-        val predBox = res.box
-
-        if (score >= 0.30f) {
-            val jumpDist = hypot((predBox.centerX() - cx).toDouble(), (predBox.centerY() - cy).toDouble()).toFloat()
-            val maxJump = if (isSmallTarget) max(110f, max(bw, bh) * 2.5f) else (max(bw, bh) * 0.85f + 24f)
-            if (jumpDist <= maxJump || score >= 0.78f) {
-                cx = predBox.centerX()
-                cy = predBox.centerY()
-                if (score >= 0.52f) {
-                    val initAspect = initBw / max(1f, initBh)
-                    val minScale = if (isSmallTarget) 0.75f else 0.45f
-                    val maxScale = if (isSmallTarget) 1.35f else 2.1f
-                    val targetW = predBox.width().coerceIn(bw * 0.93f, bw * 1.07f)
-                        .coerceIn(initBw * minScale, initBw * maxScale)
-                    val targetH = predBox.height().coerceIn(bh * 0.93f, bh * 1.07f)
-                        .coerceIn(initBh * minScale, initBh * maxScale)
-                    val candAspect = targetW / max(1f, targetH)
-                    if (candAspect in (initAspect * 0.72f)..(initAspect * 1.38f)) {
-                        bw = bw * 0.88f + targetW * 0.12f
-                        bh = bh * 0.88f + targetH * 0.12f
-                    }
-                }
-            }
-        }
-
-        // Guarded dual-template online update (4 strict guards -> adapts to rotation/lighting without drifting!)
-        if (!isSmallTarget && score >= 0.84f && res.peakMargin >= 0.24f && anchorAppSim >= 0.64f) {
-            stableHighConfFrames++
-            if (stableHighConfFrames >= DYN_UPDATE_STABLE_FRAMES) {
-                val scaleRatio = (bw * bh) / max(1f, initBw * initBh)
-                if (scaleRatio in 0.50f..2.0f) {
-                    val zCrop = max(16f, ceil(sqrt((bw * bh).toDouble())).toFloat() * Z_FACTOR)
-                    cropRgbBilinear(rgba, rowStride, pixelStride, roi, eraseOverlayBox, cx, cy, zCrop, Z_SIZE, dynArr)
-                    synchronized(sessionLock) {
-                        dynBuf.clear(); dynBuf.put(dynArr); dynBuf.rewind()
-                        hasDynTemplate = true
-                    }
-                }
-                stableHighConfFrames = 0
-            }
-        } else {
-            stableHighConfFrames = 0
-        }
-
-        val ms = (System.nanoTime() - t0) * 1e-6f
-        return VisualTracker.Result(
-            RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f),
-            score, ms, res.peakMargin
-        )
+    override fun softAdjust(box: RectF) {
+        cx = box.centerX()
+        cy = box.centerY()
+        bw = max(8f, box.width())
+        bh = max(8f, box.height())
     }
 
     override fun probeAt(
@@ -387,7 +282,10 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val t0 = System.nanoTime()
         val refW = if (probeW > 8f) probeW else initBw
         val refH = if (probeH > 8f) probeH else initBh
-        val cropSize = max(56f, ceil(sqrt((refW * refH).toDouble())).toFloat() * X_FACTOR)
+        // Match zFac/xFac ratio (1.6 -> 3.2 for small targets, 2.0 -> 4.0 for normal targets)
+        val xFac = if (isSmallTarget) 3.2f else X_FACTOR
+        val minCrop = if (isSmallTarget) 44f else 56f
+        val cropSize = max(minCrop, ceil(sqrt((refW * refH).toDouble())).toFloat() * xFac)
         cropRgbBilinear(rgba, rowStride, pixelStride, roi, null, probeCx, probeCy, cropSize, X_SIZE, probeSearchArr)
         val res = synchronized(sessionLock) {
             probeSearchBuf.clear(); probeSearchBuf.put(probeSearchArr); probeSearchBuf.rewind()

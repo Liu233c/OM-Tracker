@@ -88,7 +88,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var overlayGranted by mutableStateOf(false)
     private var usageGranted by mutableStateOf(false)
     private var blePermGranted by mutableStateOf(false)
-    private var selectedModelIndex by mutableIntStateOf(2) // 0=VitTrack, 1=NanoTrack v3, 2=YOLO + Vit, 3=MixFormerV2
+    private var selectedModelIndex by mutableIntStateOf(2) // 0=VitTrack, 1=NanoTrack v3, 2=YOLO + Vit
     private var scenePresetIndex by mutableIntStateOf(2)   // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
     private var followSpeedIndex by mutableIntStateOf(2)   // 0=慢, 1=中, 2=快
     private var joystickSpeedIndex by mutableIntStateOf(2) // 0=慢, 1=中, 2=快
@@ -96,6 +96,8 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var useNpu by mutableStateOf(true)
     private var useDeepReId by mutableStateOf(true)
     private var recordEcoMode by mutableStateOf(false)
+    private var lastDeviceAddr by mutableStateOf("")
+    private var lastDeviceName by mutableStateOf("")
     private var showScanDialog by mutableStateOf(false)
     private var isCalibrating by mutableStateOf(false)
     private var calibrationProgress by mutableFloatStateOf(0f)
@@ -147,6 +149,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        loadPrefs()
         ble = GimbalBleClient.get(this)
         ble.addListener(this)
         refreshPermissions()
@@ -275,6 +278,30 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 }
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (lastDeviceAddr.isNotEmpty() && !bleReady) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                showScanDialog = false
+                                ble.stopScan()
+                                if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
+                                    Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = "快捷重连：${lastDeviceName.ifEmpty { "上次云台" }}",
+                                fontSize = MiuixTheme.textStyles.body1.fontSize,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = lastDeviceAddr,
+                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                    }
                     scannedDevices.take(8).forEach { item ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
@@ -654,6 +681,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         selectedIndex = followSpeedIndex,
                         onSelectedIndexChange = { idx ->
                             followSpeedIndex = idx
+                            savePrefs()
                             if (requireBle()) ble.setFollowSpeed(idx)
                         }
                     )
@@ -664,6 +692,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         selectedIndex = joystickSpeedIndex,
                         onSelectedIndexChange = { idx ->
                             joystickSpeedIndex = idx
+                            savePrefs()
                             if (requireBle()) ble.setJoystickSpeed(idx)
                         }
                     )
@@ -751,6 +780,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                                 2 -> { selectedModelIndex = 2; trackSpeedIndex = 2 } // 运动敏捷
                                 3 -> { selectedModelIndex = 0; trackSpeedIndex = 1 } // 精细小目标
                             }
+                            savePrefs()
                         }
                     )
                 }
@@ -769,14 +799,14 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         summary = "选择端侧目标追踪模型",
                         items = modelOptions,
                         selectedIndex = selectedModelIndex,
-                        onSelectedIndexChange = { idx -> selectedModelIndex = idx }
+                        onSelectedIndexChange = { idx -> selectedModelIndex = idx; savePrefs() }
                     )
                     SuperDropdown(
                         title = "追踪响应速度",
                         summary = "调节自动追踪时的云台推框误差增益",
                         items = trackSpeedOptions,
                         selectedIndex = trackSpeedIndex,
-                        onSelectedIndexChange = { idx -> trackSpeedIndex = idx }
+                        onSelectedIndexChange = { idx -> trackSpeedIndex = idx; savePrefs() }
                     )
                 }
             }
@@ -791,19 +821,19 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperSwitch(
                         checked = useNpu,
-                        onCheckedChange = { useNpu = it },
+                        onCheckedChange = { useNpu = it; savePrefs() },
                         title = "NPU / GPU 硬件加速 (NNAPI FP16)",
                         summary = "通过系统 NNAPI HAL 调用骁龙 NPU/GPU 推理，降低 CPU 负载"
                     )
                     SuperSwitch(
                         checked = useDeepReId,
-                        onCheckedChange = { useDeepReId = it },
+                        onCheckedChange = { useDeepReId = it; savePrefs() },
                         title = "深度语义重检 (MobileNetV3)",
                         summary = "丢失找回时融合轻量化深度语义特征，抗旋转与光变"
                     )
                     SuperSwitch(
                         checked = recordEcoMode,
-                        onCheckedChange = { recordEcoMode = it },
+                        onCheckedChange = { recordEcoMode = it; savePrefs() },
                         title = "4K 录像节能模式",
                         summary = "追踪节拍降至 22 fps 并优化抓屏带宽，保护长时间 4K60 录像"
                     )
@@ -905,6 +935,18 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             summary = "$bleDeviceName ($bleDeviceAddr)",
                             onClick = { ble.disconnect() }
                         )
+                    } else if (lastDeviceAddr.isNotEmpty()) {
+                        SuperArrow(
+                            title = "重连上次云台",
+                            summary = "${lastDeviceName.ifEmpty { "Osmo Mobile" }} ($lastDeviceAddr)",
+                            onClick = {
+                                if (!hasBleScanPermissions()) {
+                                    requestBlePermissions()
+                                } else if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
+                                    Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
                     }
                 }
             }
@@ -941,6 +983,35 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     }
 
     // ---------------------------------------------------------------- Actions & Helpers
+
+    private fun loadPrefs() {
+        val sp = getSharedPreferences("om_tracker_prefs", MODE_PRIVATE)
+        scenePresetIndex = sp.getInt("scene_preset", 2).coerceIn(0, 3)
+        selectedModelIndex = sp.getInt("model_index", 2).coerceIn(0, 2)
+        trackSpeedIndex = sp.getInt("track_speed", 2).coerceIn(0, 2)
+        followSpeedIndex = sp.getInt("follow_speed", 2).coerceIn(0, 2)
+        joystickSpeedIndex = sp.getInt("joystick_speed", 2).coerceIn(0, 2)
+        useNpu = sp.getBoolean("use_npu", true)
+        useDeepReId = sp.getBoolean("use_deep_reid", true)
+        recordEcoMode = sp.getBoolean("record_eco", false)
+        lastDeviceAddr = sp.getString("last_dev_addr", "") ?: ""
+        lastDeviceName = sp.getString("last_dev_name", "") ?: ""
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences("om_tracker_prefs", MODE_PRIVATE).edit()
+            .putInt("scene_preset", scenePresetIndex)
+            .putInt("model_index", selectedModelIndex)
+            .putInt("track_speed", trackSpeedIndex)
+            .putInt("follow_speed", followSpeedIndex)
+            .putInt("joystick_speed", joystickSpeedIndex)
+            .putBoolean("use_npu", useNpu)
+            .putBoolean("use_deep_reid", useDeepReId)
+            .putBoolean("record_eco", recordEcoMode)
+            .putString("last_dev_addr", lastDeviceAddr)
+            .putString("last_dev_name", lastDeviceName)
+            .apply()
+    }
 
     private fun requireBle(): Boolean {
         if (!bleReady) {
@@ -1031,8 +1102,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 needed.add(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
         }
         if (needed.isNotEmpty()) permLauncher.launch(needed.toTypedArray())
     }
@@ -1054,6 +1127,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             if (ready) {
                 bleDeviceName = ble.deviceName.ifEmpty { "Osmo Mobile" }
                 bleDeviceAddr = ble.deviceAddress.ifEmpty { "--" }
+                if (ble.deviceAddress.isNotBlank()) {
+                    lastDeviceAddr = ble.deviceAddress
+                    lastDeviceName = bleDeviceName
+                    savePrefs()
+                }
             }
         }
     }

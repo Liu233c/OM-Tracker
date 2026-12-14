@@ -109,9 +109,22 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private val vfAsyncRect = RectF()
     private val lastDrawnNormBox = RectF()
 
+    private data class AsyncSnapshot(
+        val buf: ByteBuffer,
+        val w: Int,
+        val h: Int,
+        val rowStride: Int,
+        val pixelStride: Int,
+        val capW: Int,
+        val capH: Int,
+        val vfAsync: RectF
+    )
+
     @Volatile private var tracker: VisualTracker? = null
     @Volatile private var yoloDetector: YoloReDetector? = null
     @Volatile private var deepReId: DeepReIdMatcher? = null
+    private var loadedUseNpu: Boolean? = null
+    private var loadedUseDeepReId: Boolean? = null
     @Volatile private var activeBackendTag = "CPU"
     @Volatile private var modelType = "person" // "vit", "nano", "person" (YOLO+Vit)
     @Volatile private var trackSpeedLevel = 2  // 0=柔和, 1=标准, 2=灵敏
@@ -126,6 +139,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     @Volatile private var trackingActive = false
     @Volatile private var trackingSessionId = 0
     @Volatile private var overlaysVisible = true
+    @Volatile private var latestAnchorAppSim = 1.0f
 
     private var lostFrames = 0
     private var goodFramesCount = 0
@@ -151,8 +165,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private val smoothedDisplayBox = RectF()
     private val screenBoxBuf = RectF()
     private var asyncFrameBuf: ByteBuffer? = null
-    private var asyncRowStride = 0
-    private var asyncPixelStride = 0
     private val redetectBusy = AtomicBoolean(false)
     @Volatile private var asyncRedetectResult: VisualTracker.Result? = null
     @Volatile private var asyncYoloAssistBox: RectF? = null
@@ -198,28 +210,40 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(dm)
         if (dm.widthPixels != screenW || dm.heightPixels != screenH) {
-            screenW = dm.widthPixels
-            screenH = dm.heightPixels
-            val ratio = if (screenW > 900) 900f / screenW else 1.0f
-            capW = max(240, (screenW * ratio).roundToInt() and 1.inv())
-            capH = max(240, (screenH * ratio).roundToInt() and 1.inv())
-            asyncW = max(180, (capW / 2) and 1.inv())
-            asyncH = max(180, (capH / 2) and 1.inv())
-            scaleX = capW.toFloat() / screenW
-            scaleY = capH.toFloat() / screenH
-            val isScreenLand = screenW > screenH
-            if (isScreenLand) {
-                vfScreenRect.set(screenW * 0.08f, 0f, screenW * 0.88f, screenH.toFloat())
-                vfCapRect.set(capW * 0.08f, 0f, capW * 0.88f, capH.toFloat())
-                vfAsyncRect.set(asyncW * 0.08f, 0f, asyncW * 0.88f, asyncH.toFloat())
+            val newScreenW = dm.widthPixels
+            val newScreenH = dm.heightPixels
+            val targetCapW = if (recordEcoMode && scenePreset != 3) 640f else 900f
+            val ratio = if (newScreenW > targetCapW) targetCapW / newScreenW else 1.0f
+            val newCapW = max(240, (newScreenW * ratio).roundToInt() and 1.inv())
+            val newCapH = max(240, (newScreenH * ratio).roundToInt() and 1.inv())
+            val newAsyncW = if (scenePreset == 3) newCapW else max(180, (newCapW / 2) and 1.inv())
+            val newAsyncH = if (scenePreset == 3) newCapH else max(180, (newCapH / 2) and 1.inv())
+            val isScreenLand = newScreenW > newScreenH
+            val newVfScreen = if (isScreenLand) {
+                RectF(newScreenW * 0.08f, 0f, newScreenW * 0.88f, newScreenH.toFloat())
             } else {
-                vfScreenRect.set(0f, screenH * VF_TOP_FRAC, screenW.toFloat(), screenH * VF_BOTTOM_FRAC)
-                vfCapRect.set(0f, capH * VF_TOP_FRAC, capW.toFloat(), capH * VF_BOTTOM_FRAC)
-                vfAsyncRect.set(0f, asyncH * VF_TOP_FRAC, asyncW.toFloat(), asyncH * VF_BOTTOM_FRAC)
+                RectF(0f, newScreenH * VF_TOP_FRAC, newScreenW.toFloat(), newScreenH * VF_BOTTOM_FRAC)
             }
-            overlayView?.setViewfinderRect(vfScreenRect)
+            overlayView?.setViewfinderRect(newVfScreen)
             val dpi = dm.densityDpi
+            // Apply all capture/geometry updates strictly on VisionTrack thread to avoid data races
             visionHandler.post {
+                screenW = newScreenW
+                screenH = newScreenH
+                capW = newCapW
+                capH = newCapH
+                asyncW = newAsyncW
+                asyncH = newAsyncH
+                scaleX = capW.toFloat() / screenW
+                scaleY = capH.toFloat() / screenH
+                vfScreenRect.set(newVfScreen)
+                if (isScreenLand) {
+                    vfCapRect.set(capW * 0.08f, 0f, capW * 0.88f, capH.toFloat())
+                    vfAsyncRect.set(asyncW * 0.08f, 0f, asyncW * 0.88f, asyncH.toFloat())
+                } else {
+                    vfCapRect.set(0f, capH * VF_TOP_FRAC, capW.toFloat(), capH * VF_BOTTOM_FRAC)
+                    vfAsyncRect.set(0f, asyncH * VF_TOP_FRAC, asyncW.toFloat(), asyncH * VF_BOTTOM_FRAC)
+                }
                 gpuCapture?.release()
                 val gc = GpuFrameCapture(capW, capH, visionHandler) { onGpuFrameAvailable() }
                 gpuCapture = gc
@@ -353,10 +377,10 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     private fun hasUsageStatsPermission(): Boolean {
         val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        @Suppress("DEPRECATION")
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
         } else {
-            @Suppress("DEPRECATION")
             appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
         }
         return mode == AppOpsManager.MODE_ALLOWED
@@ -419,8 +443,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         val ratio = if (screenW > targetCapW) targetCapW / screenW else 1.0f
         capW = max(240, (screenW * ratio).roundToInt() and 1.inv())
         capH = max(240, (screenH * ratio).roundToInt() and 1.inv())
-        asyncW = max(180, (capW / 2) and 1.inv())
-        asyncH = max(180, (capH / 2) and 1.inv())
+        asyncW = if (scenePreset == 3) capW else max(180, (capW / 2) and 1.inv())
+        asyncH = if (scenePreset == 3) capH else max(180, (capH / 2) and 1.inv())
         scaleX = capW.toFloat() / screenW
         scaleY = capH.toFloat() / screenH
 
@@ -667,14 +691,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             setOnBoxSelectedListener { screenRect ->
                 dismissSelectOverlay()
                 if (screenRect != null) {
-                    gCx.reset(); gCy.reset()
-                    dCx.reset(); dCy.reset(); dW.reset(); dH.reset()
-                    lastDrawnCapBox.setEmpty()
                     asyncRedetectResult = null
                     asyncYoloAssistBox = null
-                    lostFrames = 0
+                    latestAnchorAppSim = 1.0f
                     updateStopButtonState(true)
-                    // P0: Delay 90ms (~3 frames) so white selection box completely disappears from SurfaceFlinger before anchor capture!
+                    // Delay 90ms (~3 frames) so white selection box completely disappears from SurfaceFlinger before anchor capture
                     val targetBox = RectF(screenRect)
                     uiHandler.postDelayed({
                         pendingInitScreenBox = targetBox
@@ -717,35 +738,47 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     private fun loadTrackerAsync(type: String) {
         overlayView?.updateHud("正在加载 ${modelShortLabel(type)}...")
-        visionHandler.post {
-            tracker?.close()
-            tracker = null
-            runCatching {
-                when (type) {
-                    "nano" -> {
-                        val nt = NanoTrackTracker(this, useNpu)
-                        tracker = nt
-                        activeBackendTag = nt.backendTag
-                    }
-                    else -> {
-                        val vt = VitTrackTracker(this, useNpu)
-                        tracker = vt
-                        activeBackendTag = vt.backendTag
-                    }
+        val npuFlag = useNpu
+        val reidFlag = useDeepReId
+        // Serialize teardown/reload of worker models on ReDetectWorker so hot-switching NPU/DeepReId always takes effect cleanly
+        redetectHandler.post {
+            val needRebuildYolo = (yoloDetector == null) || (loadedUseNpu != npuFlag)
+            val needRebuildReId = (loadedUseNpu != npuFlag) || (loadedUseDeepReId != reidFlag)
+            if (needRebuildYolo) {
+                yoloDetector?.close()
+                yoloDetector = runCatching { YoloReDetector(this, npuFlag) }.getOrNull()
+            }
+            if (needRebuildReId) {
+                deepReId?.close()
+                deepReId = if (reidFlag) {
+                    runCatching { DeepReIdMatcher(this, npuFlag) }.getOrNull()
+                } else {
+                    null
                 }
-                if (yoloDetector == null) {
-                    yoloDetector = YoloReDetector(this, useNpu)
-                }
-                if (useDeepReId && deepReId == null) {
-                    redetectHandler.post {
-                        if (deepReId == null) {
-                            deepReId = DeepReIdMatcher(this, useNpu)
+            }
+            loadedUseNpu = npuFlag
+            loadedUseDeepReId = reidFlag
+
+            visionHandler.post {
+                tracker?.close()
+                tracker = null
+                runCatching {
+                    when (type) {
+                        "nano" -> {
+                            val nt = NanoTrackTracker(this, npuFlag)
+                            tracker = nt
+                            activeBackendTag = nt.backendTag
+                        }
+                        else -> {
+                            val vt = VitTrackTracker(this, npuFlag)
+                            tracker = vt
+                            activeBackendTag = vt.backendTag
                         }
                     }
+                    overlayView?.updateHud("${modelShortLabel(type)}[$activeBackendTag] 就绪 · 点「框选」锁定目标")
+                }.onFailure { e ->
+                    overlayView?.updateHud("模型加载失败: ${e.message}")
                 }
-                overlayView?.updateHud("${modelShortLabel(type)}[$activeBackendTag] 就绪 · 点「框选」锁定目标")
-            }.onFailure { e ->
-                overlayView?.updateHud("模型加载失败: ${e.message}")
             }
         }
     }
@@ -757,19 +790,26 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         pendingInitScreenBox = null
         asyncRedetectResult = null
         asyncYoloAssistBox = null
-        lastDrawnCapBox.setEmpty()
-        lostFrames = 0
-        goodFramesCount = 0
-        redetectPendingBox = null
-        redetectHits = 0
+        latestAnchorAppSim = 1.0f
         initYoloClassId = -1
         appearance.reset()
         deepReId?.reset()
         dismissSelectOverlay()
         updateStopButtonState(false)
         overlayView?.updateTracking(null, 0f, "${modelShortLabel(modelType)} 待机 · ${AXIS_NAMES[axisMode]}")
-        if (wasActive) {
-            visionHandler.post {
+        redetectHandler.post {
+            redetectPendingBox = null
+            redetectHits = 0
+            gridScanCursor = 0
+        }
+        visionHandler.post {
+            lastDrawnCapBox.setEmpty()
+            lastDrawnNormBox.setEmpty()
+            lostFrames = 0
+            goodFramesCount = 0
+            gCx.reset(); gCy.reset()
+            dCx.reset(); dCy.reset(); dW.reset(); dH.reset()
+            if (wasActive) {
                 repeat(5) {
                     ble.sendVotBox(false, 0.5f, 0.5f, 0.2f, 0.2f)
                     runCatching { Thread.sleep(25) }
@@ -778,28 +818,28 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         }
     }
 
-    private fun readAsyncSnapshotFromGpu(gpu: GpuFrameCapture): ByteBuffer {
-        val needed = asyncW * asyncH * 4
+    private fun readAsyncSnapshotFromGpu(gpu: GpuFrameCapture): AsyncSnapshot {
+        val aw = asyncW
+        val ah = asyncH
+        val needed = aw * ah * 4
         var dst = asyncFrameBuf
         if (dst == null || dst.capacity() < needed) {
             dst = ByteBuffer.allocateDirect(needed)
             asyncFrameBuf = dst
         }
-        gpu.readRegionRgba(0f, 0f, 1f, 1f, asyncW, asyncH, dst, null)
-        asyncRowStride = asyncW * 4
-        asyncPixelStride = 4
-        return dst
+        gpu.readRegionRgba(0f, 0f, 1f, 1f, aw, ah, dst, null)
+        return AsyncSnapshot(dst, aw, ah, aw * 4, 4, capW, capH, RectF(vfAsyncRect))
     }
 
-    private fun capToAsync(r: RectF): RectF {
-        val sx = asyncW.toFloat() / capW
-        val sy = asyncH.toFloat() / capH
+    private fun capToAsync(r: RectF, snap: AsyncSnapshot): RectF {
+        val sx = snap.w.toFloat() / snap.capW
+        val sy = snap.h.toFloat() / snap.capH
         return RectF(r.left * sx, r.top * sy, r.right * sx, r.bottom * sy)
     }
 
-    private fun asyncToCap(r: RectF): RectF {
-        val sx = capW.toFloat() / asyncW
-        val sy = capH.toFloat() / asyncH
+    private fun asyncToCap(r: RectF, snap: AsyncSnapshot): RectF {
+        val sx = snap.capW.toFloat() / snap.w
+        val sy = snap.capH.toFloat() / snap.h
         return RectF(r.left * sx, r.top * sy, r.right * sx, r.bottom * sy)
     }
 
@@ -848,7 +888,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lastRoiDetectNs = nowNs
             if (redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
-                autoDetectViewfinderBounds(snap, asyncW, asyncH, asyncRowStride, asyncPixelStride)
+                autoDetectViewfinderBounds(snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride)
                 redetectBusy.set(false)
             }
             return
@@ -860,6 +900,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         if (initScreen != null) {
             pendingInitScreenBox = null
             val mySession = ++trackingSessionId
+            gCx.reset(); gCy.reset()
+            dCx.reset(); dCy.reset(); dW.reset(); dH.reset()
+            lastDrawnCapBox.setEmpty()
+            lastDrawnNormBox.setEmpty()
+            latestAnchorAppSim = 1.0f
             val initCap = RectF(
                 initScreen.left * scaleX,
                 initScreen.top * scaleY,
@@ -886,18 +931,21 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
             if (redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
-                val initAsync = capToAsync(initCap)
+                val initAsync = capToAsync(initCap, snap)
                 val yolo = yoloDetector
                 val reid = if (useDeepReId) deepReId else null
                 redetectHandler.post {
                     try {
                         if (trackingSessionId == mySession) {
-                            appearance.init(snap, asyncW, asyncH, asyncRowStride, asyncPixelStride, initAsync)
+                            gridScanCursor = 0
+                            redetectPendingBox = null
+                            redetectHits = 0
+                            appearance.init(snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, initAsync)
                             if (reid != null && reid.isAvailable) {
-                                reid.init(snap, asyncW, asyncH, asyncRowStride, asyncPixelStride, initAsync)
+                                reid.init(snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, initAsync)
                             }
                             if (yolo != null && yolo.isAvailable) {
-                                val dets = yolo.detect(snap, asyncRowStride, asyncPixelStride, vfAsyncRect, 0.25f)
+                                val dets = yolo.detect(snap.buf, snap.rowStride, snap.pixelStride, snap.vfAsync, 0.25f)
                                 var bestIou = 0.28f
                                 var foundCls = -1
                                 for (d in dets) {
@@ -915,9 +963,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
             lostFrames = 0
             goodFramesCount = 0
-            gridScanCursor = 0
-            redetectPendingBox = null
-            redetectHits = 0
             asyncRedetectResult = null
             asyncYoloAssistBox = null
             fpsWindowStartNs = nowNs
@@ -954,8 +999,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 gCx.reset(); gCy.reset()
                 dCx.reset(); dCy.reset(); dW.reset(); dH.reset()
                 lostFrames = 0
-                redetectPendingBox = null
-                redetectHits = 0
+                latestAnchorAppSim = 1.0f
                 lastDrawnCapBox.set(found.box)
                 capToScreenInto(found.box, screenBoxBuf)
                 overlayView?.updateTracking(screenBoxBuf, found.score, "${modelShortLabel(modelType)} 已重新找回")
@@ -965,11 +1009,17 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             if (redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
                 val curLost = lostFrames
+                val refCapCx = lastGoodCapCx
+                val refCapCy = lastGoodCapCy
+                val refInitW = initCapW
+                val refInitH = initCapH
                 redetectHandler.post {
                     try {
                         if (trackingActive && trackingSessionId == mySession) {
-                            val res = runHybridReDetection(t, snap, asyncRowStride, asyncPixelStride, curLost)
+                            val res = runHybridReDetection(t, snap, curLost, refCapCx, refCapCy, refInitW, refInitH)
                             if (res != null && trackingActive && trackingSessionId == mySession) {
+                                redetectPendingBox = null
+                                redetectHits = 0
                                 asyncRedetectResult = res
                             }
                         }
@@ -989,28 +1039,31 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             return
         }
 
-        // State: LOCKED or short COASTING — GPU zero-copy 256KB crop + shader bracket erasure!
+        // State: LOCKED or short COASTING — GPU zero-copy 256KB crop + density-matched shader bracket erasure
         val searchMul = if (lostFrames > 0) 1.30f else 1.0f
+        val eraseBandPx = max(12f, 7.5f * resources.displayMetrics.density * scaleX)
         var res = t.trackFromGpu(
             gpu, vfCapRect,
             eraseNormBox = if (lastDrawnNormBox.isEmpty) null else lastDrawnNormBox,
+            eraseBandPx = eraseBandPx,
             searchScaleMul = searchMul,
-            anchorAppSim = 0.85f
+            anchorAppSim = latestAnchorAppSim
         ) ?: return
         if (!trackingActive || trackingSessionId != mySession) return
 
         val yoloSnapBox = asyncYoloAssistBox
-        if (yoloSnapBox != null && modelType == "person") {
+        if (yoloSnapBox != null && modelType == "person" && initYoloClassId >= 0) {
             asyncYoloAssistBox = null
-            if (rectIou(res.box, yoloSnapBox) >= 0.30f) {
+            if (rectIou(res.box, yoloSnapBox) >= 0.34f) {
+                // Gentle fusion + softAdjust preserves dynamic template & avoids temporal lag pullback
                 val fused = RectF(
-                    res.box.left * 0.55f + yoloSnapBox.left * 0.45f,
-                    res.box.top * 0.55f + yoloSnapBox.top * 0.45f,
-                    res.box.right * 0.55f + yoloSnapBox.right * 0.45f,
-                    res.box.bottom * 0.55f + yoloSnapBox.bottom * 0.45f
+                    res.box.left * 0.72f + yoloSnapBox.left * 0.28f,
+                    res.box.top * 0.72f + yoloSnapBox.top * 0.28f,
+                    res.box.right * 0.72f + yoloSnapBox.right * 0.28f,
+                    res.box.bottom * 0.72f + yoloSnapBox.bottom * 0.28f
                 )
-                t.relock(fused)
-                res = VisualTracker.Result(fused, kotlin.math.max(res.score, 0.80f), res.inferMs, res.peakMargin)
+                t.softAdjust(fused)
+                res = VisualTracker.Result(fused, max(res.score, 0.78f), res.inferMs, res.peakMargin)
             }
         }
 
@@ -1020,25 +1073,44 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lastGoodCapCx = res.box.centerX()
             lastGoodCapCy = res.box.centerY()
 
-            val needYolo = (modelType == "person" && (goodFramesCount % 6 == 0))
+            val needYolo = (modelType == "person" && initYoloClassId >= 0 && (goodFramesCount % 6 == 0))
+            val needAnchorCheck = (goodFramesCount % 12 == 0)
             val needApp = (res.score >= 0.78f && (goodFramesCount % 18 == 0))
-            if ((needYolo || needApp) && redetectBusy.compareAndSet(false, true)) {
+            val needReId = (useDeepReId && res.score >= 0.80f && (goodFramesCount % 36 == 0))
+            if ((needYolo || needAnchorCheck || needApp || needReId) && redetectBusy.compareAndSet(false, true)) {
                 val snap = readAsyncSnapshotFromGpu(gpu)
-                val curAsyncBox = capToAsync(res.box)
+                val curAsyncBox = capToAsync(res.box, snap)
                 val yolo = yoloDetector
+                val reid = if (useDeepReId) deepReId else null
+                val targetCls = initYoloClassId
                 redetectHandler.post {
                     try {
                         if (trackingActive && trackingSessionId == mySession) {
-                            if (needApp) {
-                                appearance.addSample(snap, asyncW, asyncH, asyncRowStride, asyncPixelStride, curAsyncBox)
+                            val anchorSim = appearance.matchAnchorOnly(
+                                snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, curAsyncBox
+                            )
+                            latestAnchorAppSim = anchorSim
+                            if (needApp && anchorSim >= 0.56f) {
+                                appearance.addSample(
+                                    snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, curAsyncBox
+                                )
                             }
-                            if (needYolo && yolo != null && yolo.isAvailable) {
-                                val dets = yolo.detect(snap, asyncRowStride, asyncPixelStride, vfAsyncRect, 0.35f)
-                                val targetCls = if (initYoloClassId >= 0) initYoloClassId else 0
-                                val best = dets.filter { it.classId == targetCls || it.classId == 0 || it.classId == 15 || it.classId == 16 }
+                            if (needReId && anchorSim >= 0.62f && reid != null && reid.isAvailable) {
+                                reid.addSample(
+                                    snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, curAsyncBox
+                                )
+                            }
+                            if (needYolo && targetCls >= 0 && yolo != null && yolo.isAvailable) {
+                                val dets = yolo.detect(snap.buf, snap.rowStride, snap.pixelStride, snap.vfAsync, 0.35f)
+                                val best = dets.filter { it.classId == targetCls }
                                     .maxByOrNull { rectIou(curAsyncBox, it.box) }
-                                if (best != null && rectIou(curAsyncBox, best.box) >= 0.32f) {
-                                    asyncYoloAssistBox = asyncToCap(best.box)
+                                if (best != null && rectIou(curAsyncBox, best.box) >= 0.34f) {
+                                    val candSim = appearance.match(
+                                        snap.buf, snap.w, snap.h, snap.rowStride, snap.pixelStride, best.box
+                                    )
+                                    if (candSim >= 0.45f) {
+                                        asyncYoloAssistBox = asyncToCap(best.box, snap)
+                                    }
                                 }
                             }
                         }
@@ -1051,9 +1123,11 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             lostFrames++
             if (lostFrames == 9) {
                 ble.sendVotBox(false, 0.5f, 0.5f, 0.2f, 0.2f)
-                redetectPendingBox = null
-                redetectHits = 0
                 asyncRedetectResult = null
+                redetectHandler.post {
+                    redetectPendingBox = null
+                    redetectHits = 0
+                }
             }
         }
 
@@ -1169,27 +1243,40 @@ class TrackerService : Service(), GimbalBleClient.Listener {
      * Excludes the bottom 11% camera zoom-pill UI zone from grid search to prevent false-locks.
      */
     private fun runHybridReDetection(
-        t: VisualTracker, buf: ByteBuffer, rowStride: Int, pixelStride: Int, curLostFrames: Int
+        t: VisualTracker,
+        snap: AsyncSnapshot,
+        curLostFrames: Int,
+        refCapCx: Float,
+        refCapCy: Float,
+        refInitW: Float,
+        refInitH: Float
     ): VisualTracker.Result? {
         var bestCand: VisualTracker.Result? = null
         var bestAppSim = 0f
         var bestCombined = 0f
         var bestFromClassYolo = false
 
-        val isSmall = (scenePreset == 3) || (kotlin.math.min(initCapW, initCapH) < 64f)
-        val aScaleX = asyncW.toFloat() / capW
-        val aScaleY = asyncH.toFloat() / capH
-        val initAsyncW = initCapW * aScaleX
-        val initAsyncH = initCapH * aScaleY
-        val cleanRoi = RectF(vfAsyncRect.left, vfAsyncRect.top, vfAsyncRect.right, vfAsyncRect.top + vfAsyncRect.height() * 0.89f)
+        val buf = snap.buf
+        val aw = snap.w
+        val ah = snap.h
+        val rowStride = snap.rowStride
+        val pixelStride = snap.pixelStride
+
+        val isSmall = (scenePreset == 3) || (kotlin.math.min(refInitW, refInitH) < 64f)
+        val aScaleX = aw.toFloat() / snap.capW
+        val aScaleY = ah.toFloat() / snap.capH
+        val initAsyncW = refInitW * aScaleX
+        val initAsyncH = refInitH * aScaleY
+        val vfA = snap.vfAsync
+        val cleanRoi = RectF(vfA.left, vfA.top, vfA.right, vfA.top + vfA.height() * 0.89f)
 
         val reid = if (useDeepReId) deepReId else null
 
         fun consider(probe: VisualTracker.Result?, minScore: Float, minApp: Float, classMatched: Boolean) {
             if (probe == null || probe.score < minScore) return
-            val handSim = appearance.match(buf, asyncW, asyncH, rowStride, pixelStride, probe.box)
+            val handSim = appearance.match(buf, aw, ah, rowStride, pixelStride, probe.box)
             val appSim = if (reid != null && reid.isAvailable && !isSmall) {
-                val deepSim = reid.match(buf, asyncW, asyncH, rowStride, pixelStride, probe.box)
+                val deepSim = reid.match(buf, aw, ah, rowStride, pixelStride, probe.box)
                 deepSim * 0.55f + handSim * 0.45f
             } else {
                 handSim
@@ -1199,7 +1286,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 val combined = probe.score * 0.58f + appSim * 0.42f + if (classMatched) 0.08f else 0f
                 if (combined > bestCombined) {
                     bestCombined = combined
-                    bestCand = VisualTracker.Result(asyncToCap(probe.box), probe.score, probe.inferMs, probe.peakMargin)
+                    bestCand = VisualTracker.Result(asyncToCap(probe.box, snap), probe.score, probe.inferMs, probe.peakMargin)
                     bestAppSim = appSim
                     bestFromClassYolo = classMatched
                 }
@@ -1207,16 +1294,16 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         }
 
         // Prong 1: Local probe at last-known position
-        if (lastGoodCapCx > 0f && lastGoodCapCy > 0f) {
+        if (refCapCx > 0f && refCapCy > 0f) {
             val localProbe = t.probeAt(
-                buf, asyncW, asyncH, rowStride, pixelStride,
-                lastGoodCapCx * aScaleX, lastGoodCapCy * aScaleY, initAsyncW, initAsyncH, cleanRoi
+                buf, aw, ah, rowStride, pixelStride,
+                refCapCx * aScaleX, refCapCy * aScaleY, initAsyncW, initAsyncH, cleanRoi
             )
             consider(localProbe, minScore = 0.54f, minApp = 0.40f, classMatched = false)
         }
 
         // Prong 2: Multi-scale global grid (4x4 for small targets, 3x3 for normal)
-        if (bestCand == null || (bestCand?.score ?: 0f) < 0.72f) {
+        if (bestCand == null || bestCand.score < 0.72f) {
             val scales = if (isSmall) floatArrayOf(1.0f, 1.25f) else floatArrayOf(1.0f, 1.45f, 0.65f)
             val cols = if (isSmall) 4 else 3
             val rows = if (isSmall) 4 else 3
@@ -1231,7 +1318,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 val probeCx = cleanRoi.left + cleanRoi.width() * ((gx + 0.5f) / cols)
                 val probeCy = cleanRoi.top + cleanRoi.height() * ((gy + 0.5f) / rows)
                 val probe = t.probeAt(
-                    buf, asyncW, asyncH, rowStride, pixelStride,
+                    buf, aw, ah, rowStride, pixelStride,
                     probeCx, probeCy, initAsyncW * sc, initAsyncH * sc, cleanRoi
                 )
                 consider(probe, minScore = 0.54f, minApp = 0.42f, classMatched = false)
@@ -1241,7 +1328,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         // Prong 3: Class-aware full-frame NNAPI FP16 YOLOv8n
         val yolo = yoloDetector
         if ((!isSmall || initYoloClassId >= 0) &&
-            (bestCand == null || (bestCand?.score ?: 0f) < 0.70f) &&
+            (bestCand == null || bestCand.score < 0.70f) &&
             yolo != null && yolo.isAvailable && (curLostFrames % 2 == 0)
         ) {
             val dets = yolo.detect(buf, rowStride, pixelStride, cleanRoi, 0.25f)
@@ -1252,13 +1339,13 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 dets
             }
             val topCands = prioritized.map { d ->
-                d to appearance.match(buf, asyncW, asyncH, rowStride, pixelStride, d.box)
+                d to appearance.match(buf, aw, ah, rowStride, pixelStride, d.box)
             }.sortedByDescending { it.second }.take(3)
 
             for ((det, _) in topCands) {
                 val clsMatch = (initYoloClassId >= 0 && det.classId == initYoloClassId)
                 val probe = t.probeAt(
-                    buf, asyncW, asyncH, rowStride, pixelStride,
+                    buf, aw, ah, rowStride, pixelStride,
                     det.box.centerX(), det.box.centerY(), det.box.width(), det.box.height(), cleanRoi
                 )
                 consider(
@@ -1283,7 +1370,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 (cand.box.centerX() - prev.centerX()).toDouble(),
                 (cand.box.centerY() - prev.centerY()).toDouble()
             ).toFloat()
-            if (dist < max(70f, max(initCapW, initCapH) * 1.4f)) {
+            if (dist < max(70f, max(refInitW, refInitH) * 1.4f)) {
                 redetectHits++
             } else {
                 redetectHits = 1
@@ -1298,21 +1385,27 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     override fun onDestroy() {
         ble.removeListener(this)
         uiHandler.removeCallbacks(fgMonitorTask)
+        trackingSessionId++
         trackingActive = false
-        stopCapture()
+        pendingInitScreenBox = null
+        virtualDisplay?.release(); virtualDisplay = null
+        mediaProjection?.stop(); mediaProjection = null
         removeOverlays()
+        // Drain ReDetectWorker BEFORE closing tracker on VisionTrack so probeAt() never races tracker.close()
         redetectHandler.post {
             yoloDetector?.close()
             yoloDetector = null
             deepReId?.close()
             deepReId = null
+            visionHandler.post {
+                gpuCapture?.release()
+                gpuCapture = null
+                tracker?.close()
+                tracker = null
+                visionThread.quitSafely()
+            }
+            redetectThread.quitSafely()
         }
-        visionHandler.post {
-            tracker?.close()
-            tracker = null
-        }
-        redetectThread.quitSafely()
-        visionThread.quitSafely()
         super.onDestroy()
     }
 
