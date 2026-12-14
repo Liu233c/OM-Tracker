@@ -24,6 +24,9 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean)
         fun onStateChanged(state: String, ready: Boolean, mtu: Int)
         fun onAttitude(yaw: Float, pitch: Float, roll: Float, mode: Int)
+        fun onCalibrationUpdate(
+            active: Boolean, progress: Int, statusText: String, finished: Boolean, success: Boolean
+        ) {}
     }
 
     companion object {
@@ -83,6 +86,19 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     private var rxLen = 0
     private var keepaliveTick = 0
     private var enablingSvcChg = false
+
+    // Real hardware calibration state machine (driven by 0x04/0x08 ACK + 0x04/0x05 flags & attitude settling)
+    @Volatile private var calibActive = false
+    private var calibAckReceived = false
+    private var calibSawFwFlag = false
+    private var calibSawMotion = false
+    private var calibStartMs = 0L
+    private var calibStillSinceMs = 0L
+    private var calibLastYaw = 0f
+    private var calibLastPitch = 0f
+    private var calibLastRoll = 0f
+    private var calibHasPrevAtt = false
+    private var calibLastProg = 0
 
     private val keepaliveTask = object : Runnable {
         override fun run() {
@@ -207,7 +223,17 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             charSvcChg = null
         }
         runCatching { g.close() }
+        if (calibActive) {
+            calibActive = false
+            notifyCalibration(false, 0, "云台连接已断开，校准中断", finished = true, success = false)
+        }
         updateState(reason, false, 23)
+    }
+
+    private fun notifyCalibration(
+        active: Boolean, progress: Int, statusText: String, finished: Boolean, success: Boolean
+    ) {
+        listeners.forEach { it.onCalibrationUpdate(active, progress, statusText, finished, success) }
     }
 
     private fun updateState(st: String, rdy: Boolean, mtu: Int) {
@@ -359,10 +385,19 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     }
 
     /**
-     * Trigger gimbal auto-calibration via 0x04/0x08 (verified in HCI log, empty payload -> ACK 00).
+     * Trigger gimbal auto-calibration via 0x04/0x08 and track real hardware ACK + 0x04/0x05 telemetry.
      */
     fun startAutoCalibration() {
         if (!isReady) return
+        calibActive = true
+        calibAckReceived = false
+        calibSawFwFlag = false
+        calibSawMotion = false
+        calibStartMs = System.currentTimeMillis()
+        calibStillSinceMs = 0L
+        calibHasPrevAtt = false
+        calibLastProg = 0
+        notifyCalibration(true, 0, "正在等待云台响应校准指令...", finished = false, success = false)
         sendFrame(
             BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
             0x04, 0x08, ByteArray(0)
@@ -469,9 +504,25 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             val c16 = (rxBuf[i + ln - 2].toInt() and 0xFF) or ((rxBuf[i + ln - 1].toInt() and 0xFF) shl 8)
             if (BleDuml.crc16(rxBuf, i, ln - 2) != c16) { i++; continue }
 
+            val cmdType = rxBuf[i + 8].toInt() and 0xFF
             val cmdSet = rxBuf[i + 9].toInt() and 0xFF
             val cmdId = rxBuf[i + 10].toInt() and 0xFF
-            if (cmdSet == 0x04 && cmdId == 0x05) {
+            if (cmdSet == 0x04 && cmdId == 0x08 && (cmdType and 0x80) != 0 && calibActive) {
+                val payLen = ln - BleDuml.HEADER_LEN - 2
+                val errCode = if (payLen > 0) (rxBuf[i + BleDuml.HEADER_LEN].toInt() and 0xFF) else 0
+                if (errCode == 0) {
+                    calibAckReceived = true
+                    calibLastProg = maxOf(calibLastProg, 8)
+                    notifyCalibration(true, calibLastProg, "云台已接受指令，正在自动校准...", finished = false, success = false)
+                } else {
+                    calibActive = false
+                    notifyCalibration(
+                        false, 0,
+                        "云台拒绝校准 (错误码 0x${errCode.toString(16).uppercase()})",
+                        finished = true, success = false
+                    )
+                }
+            } else if (cmdSet == 0x04 && cmdId == 0x05) {
                 val payload = rxBuf.copyOfRange(i + BleDuml.HEADER_LEN, i + ln - 2)
                 BleDuml.decodeAttitude0405(payload)?.let { att ->
                     yaw = att.yaw
@@ -480,6 +531,9 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                     workMode = att.workMode
                     hasAttitude = true
                     listeners.forEach { it.onAttitude(yaw, pitch, roll, workMode) }
+                    if (calibActive) {
+                        processCalibrationTelemetry(att)
+                    }
                 }
             }
             i += ln
@@ -488,6 +542,68 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             val rem = rxLen - i
             if (rem > 0) System.arraycopy(rxBuf, i, rxBuf, 0, rem)
             rxLen = rem
+        }
+    }
+
+    private fun processCalibrationTelemetry(att: BleDuml.Attitude0405) {
+        val now = System.currentTimeMillis()
+        val elapsed = now - calibStartMs
+        val delta = if (calibHasPrevAtt) {
+            kotlin.math.abs(att.yaw - calibLastYaw) +
+                kotlin.math.abs(att.pitch - calibLastPitch) +
+                kotlin.math.abs(att.roll - calibLastRoll)
+        } else {
+            0f
+        }
+        calibLastYaw = att.yaw
+        calibLastPitch = att.pitch
+        calibLastRoll = att.roll
+        calibHasPrevAtt = true
+
+        // 1. Prefer explicit firmware calibration flag & progress byte when reported by gimbal
+        if (att.isCalibrating) {
+            calibSawFwFlag = true
+            val p = if (att.calibProgress in 0..100) att.calibProgress else ((elapsed / 120L).toInt().coerceIn(10, 95))
+            calibLastProg = maxOf(calibLastProg, p)
+            notifyCalibration(true, calibLastProg, "云台固件校准中...", finished = false, success = false)
+            return
+        }
+        if (calibSawFwFlag) {
+            calibActive = false
+            notifyCalibration(
+                false, 100,
+                if (att.calibSuccess) "云台自动校准完成" else "云台自动校准已结束",
+                finished = true, success = true
+            )
+            return
+        }
+
+        // 2. Fallback: track physical sweep -> settle completion from real 0x04/0x05 attitude
+        if (delta > 1.2f) {
+            calibSawMotion = true
+            calibStillSinceMs = 0L
+            val est = (15 + (elapsed / 160L).toInt()).coerceIn(calibLastProg, 86)
+            calibLastProg = est
+            notifyCalibration(true, calibLastProg, "云台正在自动扫轴校准...", finished = false, success = false)
+        } else if (calibSawMotion && elapsed >= 3500L) {
+            if (delta < 0.35f) {
+                if (calibStillSinceMs == 0L) calibStillSinceMs = now
+                val stillMs = now - calibStillSinceMs
+                val est = (86 + (stillMs * 14 / 1800).toInt()).coerceIn(calibLastProg, 99)
+                calibLastProg = est
+                if (stillMs >= 1800L) {
+                    calibActive = false
+                    notifyCalibration(false, 100, "云台自动校准完成", finished = true, success = true)
+                } else {
+                    notifyCalibration(true, calibLastProg, "云台正在归位稳定...", finished = false, success = false)
+                }
+            } else {
+                calibStillSinceMs = 0L
+            }
+        } else if (calibAckReceived) {
+            val est = (10 + (elapsed / 220L).toInt()).coerceIn(calibLastProg, 80)
+            calibLastProg = est
+            notifyCalibration(true, calibLastProg, "云台校准进行中...", finished = false, success = false)
         }
     }
 }

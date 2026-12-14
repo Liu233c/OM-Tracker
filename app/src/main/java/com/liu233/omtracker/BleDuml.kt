@@ -110,16 +110,31 @@ object BleDuml {
         return bb.array()
     }
 
-    data class Attitude0405(val yaw: Float, val pitch: Float, val roll: Float, val workMode: Int)
+    data class Attitude0405(
+        val yaw: Float,
+        val pitch: Float,
+        val roll: Float,
+        val workMode: Int,
+        val isCalibrating: Boolean = false,
+        val calibSuccess: Boolean = false,
+        val calibProgress: Int = -1
+    )
 
     /**
      * Decode 0x04/0x05 telemetry:
      *   byte 6 bits 6..7 -> current gimbal work mode (0/1/2)
+     *   byte 7 bit 4/3   -> auto-calibration active / result flags
+     *   byte 11          -> auto-calibration progress (0..100 when active)
      *   offset 24..39    -> unit quaternion (w, x, y, z)
      */
     fun decodeAttitude0405(payload: ByteArray): Attitude0405? {
         if (payload.size < 40) return null
         val mode = ((payload[6].toInt() and 0xFF) ushr 6) and 0x03
+        val flag7 = payload[7].toInt() and 0xFF
+        val isCalib = (flag7 and 0x10) != 0
+        val calibOk = (flag7 and 0x08) != 0
+        val rawProg = payload[11].toInt() and 0xFF
+        val calibProg = if (isCalib && rawProg in 0..100) rawProg else -1
         val bb = ByteBuffer.wrap(payload, 24, 16).order(ByteOrder.LITTLE_ENDIAN)
         val w = bb.float
         val x = bb.float
@@ -131,6 +146,6 @@ object BleDuml {
         val sinp = (2.0 * (w * y - z * x)).coerceIn(-1.0, 1.0)
         val pitch = Math.toDegrees(asin(sinp))
         val roll = Math.toDegrees(atan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y)))
-        return Attitude0405(yaw.toFloat(), pitch.toFloat(), roll.toFloat(), mode)
+        return Attitude0405(yaw.toFloat(), pitch.toFloat(), roll.toFloat(), mode, isCalib, calibOk, calibProg)
     }
 }

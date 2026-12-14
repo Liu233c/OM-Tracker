@@ -103,6 +103,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var showScanDialog by mutableStateOf(false)
     private var isCalibrating by mutableStateOf(false)
     private var calibrationProgress by mutableFloatStateOf(0f)
+    private var calibrationStatusText by mutableStateOf("请将云台平稳静置，校准期间请勿触碰云台或操作应用")
     private val scannedDevices = mutableStateListOf<ScannedItem>()
 
     private var openScanAfterPerm = false
@@ -199,16 +200,14 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         // Block hardware/gesture Back during gimbal calibration
         BackHandler(enabled = isCalibrating) {}
 
+        // Safety timeout guard (25s) in case gimbal never emits completion telemetry
         LaunchedEffect(isCalibrating) {
             if (isCalibrating) {
-                calibrationProgress = 0f
-                val totalSteps = 120 // ~12 seconds
-                for (i in 1..totalSteps) {
-                    delay(100)
-                    calibrationProgress = i.toFloat() / totalSteps
+                delay(25_000L)
+                if (isCalibrating) {
+                    isCalibrating = false
+                    Toast.makeText(this@MainActivity, "云台校准超时，请检查云台状态", Toast.LENGTH_SHORT).show()
                 }
-                isCalibrating = false
-                Toast.makeText(this@MainActivity, "云台自动校准完成", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -369,7 +368,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "请将云台平稳静置，校准期间请勿触碰云台或操作应用",
+                                text = calibrationStatusText,
                                 fontSize = 13.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                             )
@@ -716,8 +715,10 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         summary = "发送 0x04/0x08 自动校准指令（请将云台平放静置）",
                         onClick = {
                             if (!requireBle() || isCalibrating) return@SuperArrow
-                            ble.startAutoCalibration()
+                            calibrationProgress = 0f
+                            calibrationStatusText = "正在等待云台响应校准指令..."
                             isCalibrating = true
+                            ble.startAutoCalibration()
                         }
                     )
                     SuperArrow(
@@ -1162,6 +1163,21 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             pitchVal = pitch
             rollVal = roll
             gimbalMode = mode
+        }
+    }
+
+    override fun onCalibrationUpdate(
+        active: Boolean, progress: Int, statusText: String, finished: Boolean, success: Boolean
+    ) {
+        runOnUiThread {
+            calibrationProgress = (progress / 100f).coerceIn(0f, 1f)
+            calibrationStatusText = statusText
+            if (finished) {
+                isCalibrating = false
+                Toast.makeText(this, statusText, Toast.LENGTH_SHORT).show()
+            } else if (active) {
+                isCalibrating = true
+            }
         }
     }
 }

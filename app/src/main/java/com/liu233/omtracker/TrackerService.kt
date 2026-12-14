@@ -10,6 +10,8 @@ import android.app.usage.UsageStatsManager
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -28,6 +30,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -56,7 +59,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         const val EXTRA_ADAPTIVE_FPS  = "adaptive_fps"
         const val EXTRA_TAP_TO_TRACK  = "tap_to_track"
 
-        private const val CAMERA_PKG = "com.android.camera"
+        private const val FALLBACK_CAMERA_PKG = "com.android.camera"
         private val IGNORED_TRANSIENT_PKGS = setOf(
             "com.android.systemui",
             "com.miui.securitycenter",
@@ -86,7 +89,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     private var overlayView: OverlayView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
-    private var selectOverlayView: OverlayView? = null
+    @Volatile private var selectOverlayView: OverlayView? = null
     private var controlBar: LinearLayout? = null
     private var barParams: WindowManager.LayoutParams? = null
     private var btnSelect: TextView? = null
@@ -159,6 +162,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private var lastTrackFrameNs = 0L
     private var lastHudUpdateNs = 0L
     private var lastRoiDetectNs = 0L
+    private var lastTapRefreshNs = 0L
     private var highMotionHoldUntilNs = 0L
     private var cachedHud = ""
     private var fpsWindowStartNs = 0L
@@ -190,7 +194,9 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     @Volatile private var asyncRedetectResult: VisualTracker.Result? = null
     @Volatile private var asyncYoloAssistBox: RectF? = null
 
-    private var lastDetectedPkg: String? = CAMERA_PKG
+    private var resolvedCameraPkg: String = FALLBACK_CAMERA_PKG
+    private val knownCameraPkgs = HashSet<String>()
+    private var lastDetectedPkg: String? = FALLBACK_CAMERA_PKG
     private var nonCameraStreak = 0
     private var serviceStartMs = 0L
 
@@ -216,6 +222,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     override fun onCreate() {
         super.onCreate()
+        resolveSystemCameraPackages()
         ble = GimbalBleClient.get(this)
         ble.addListener(this)
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -223,6 +230,39 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         visionHandler = Handler(visionThread.looper)
         redetectThread = HandlerThread("ReDetectWorker", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
         redetectHandler = Handler(redetectThread.looper)
+    }
+
+    /**
+     * Dynamically resolve the device's default system camera package(s) via MediaStore intents
+     * instead of hardcoding com.android.camera, supporting Xiaomi, Pixel, Samsung, OPPO, vivo, etc.
+     */
+    private fun resolveSystemCameraPackages() {
+        knownCameraPkgs.clear()
+        knownCameraPkgs.add(FALLBACK_CAMERA_PKG)
+        var primarySystemCam: String? = null
+        var firstResolvedCam: String? = null
+        val actions = arrayOf(
+            MediaStore.INTENT_ACTION_VIDEO_CAMERA,
+            MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+        )
+        for (action in actions) {
+            val resolved = runCatching {
+                packageManager.queryIntentActivities(Intent(action), PackageManager.MATCH_DEFAULT_ONLY)
+            }.getOrDefault(emptyList())
+            for (ri in resolved) {
+                val ai = ri.activityInfo ?: continue
+                val pkg = ai.packageName ?: continue
+                if (pkg == packageName) continue
+                knownCameraPkgs.add(pkg)
+                if (firstResolvedCam == null) firstResolvedCam = pkg
+                val isSystem = (ai.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                if (isSystem && primarySystemCam == null) {
+                    primarySystemCam = pkg
+                }
+            }
+        }
+        resolvedCameraPkg = primarySystemCam ?: firstResolvedCam ?: FALLBACK_CAMERA_PKG
+        lastDetectedPkg = resolvedCameraPkg
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -349,7 +389,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         }
 
         serviceStartMs = System.currentTimeMillis()
-        lastDetectedPkg = CAMERA_PKG
+        lastDetectedPkg = resolvedCameraPkg
         nonCameraStreak = 0
         setupCapture(resCode, resData)
         setupOverlays()
@@ -365,12 +405,16 @@ class TrackerService : Service(), GimbalBleClient.Listener {
 
     private fun launchSystemCamera() {
         runCatching {
-            val cam = packageManager.getLaunchIntentForPackage(CAMERA_PKG)
+            val cam = packageManager.getLaunchIntentForPackage(resolvedCameraPkg)
             if (cam != null) {
                 cam.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(cam)
                 return
             }
+            val fallback = Intent(MediaStore.INTENT_ACTION_VIDEO_CAMERA).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(fallback)
         }
     }
 
@@ -430,7 +474,7 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         if (latestPkg != null && latestPkg !in IGNORED_TRANSIENT_PKGS) {
             lastDetectedPkg = latestPkg
         }
-        val inCamera = (lastDetectedPkg == CAMERA_PKG)
+        val inCamera = (lastDetectedPkg in knownCameraPkgs)
         if (inCamera) {
             nonCameraStreak = 0
             if (!overlaysVisible) uiHandler.post { setOverlaysVisibility(true) }
@@ -737,42 +781,47 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
         selectOverlayView = sv
+        lastTapRefreshNs = 0L
         updateSelectHighlight(true)
         runCatching { wm.addView(sv, sp) }
 
-        // Tap-to-Track: run one fast NNAPI FP16 YOLOv8n frame to highlight clickable candidate objects
+        // Immediately trigger first Tap-to-Track detection; subsequent frames refresh live in onGpuFrameAvailable()
         if (tapToTrack) {
             visionHandler.post {
                 val gpu = gpuCapture ?: return@post
-                val yolo = yoloDetector ?: return@post
-                if (!yolo.isAvailable) return@post
-                if (!redetectBusy.compareAndSet(false, true)) return@post
-                val snap = readAsyncSnapshotFromGpu(gpu)
-                val sxToScreen = 1f / scaleX
-                val syToScreen = 1f / scaleY
-                redetectHandler.post {
-                    try {
-                        val dets = yolo.detect(snap.buf, snap.rowStride, snap.pixelStride, snap.vfAsync, 0.36f)
-                        val screenBoxes = dets.take(6).map { d ->
-                            val capBox = asyncToCap(d.box, snap)
-                            RectF(
-                                capBox.left * sxToScreen,
-                                capBox.top * syToScreen,
-                                capBox.right * sxToScreen,
-                                capBox.bottom * syToScreen
-                            )
-                        }
-                        if (screenBoxes.isNotEmpty()) {
-                            uiHandler.post {
-                                if (selectOverlayView === sv) {
-                                    sv.setCandidateBoxes(screenBoxes)
-                                }
-                            }
-                        }
-                    } finally {
-                        redetectBusy.set(false)
+                triggerTapToTrackRefresh(gpu, sv)
+            }
+        }
+    }
+
+    private fun triggerTapToTrackRefresh(gpu: GpuFrameCapture, sv: OverlayView) {
+        if (selectOverlayView !== sv || sv.isUserDragging) return
+        val yolo = yoloDetector ?: return
+        if (!yolo.isAvailable) return
+        if (!redetectBusy.compareAndSet(false, true)) return
+        val snap = readAsyncSnapshotFromGpu(gpu)
+        val sxToScreen = 1f / scaleX
+        val syToScreen = 1f / scaleY
+        redetectHandler.post {
+            try {
+                if (selectOverlayView !== sv || sv.isUserDragging) return@post
+                val dets = yolo.detect(snap.buf, snap.rowStride, snap.pixelStride, snap.vfAsync, 0.34f)
+                val screenBoxes = dets.take(6).map { d ->
+                    val capBox = asyncToCap(d.box, snap)
+                    RectF(
+                        capBox.left * sxToScreen,
+                        capBox.top * syToScreen,
+                        capBox.right * sxToScreen,
+                        capBox.bottom * syToScreen
+                    )
+                }
+                uiHandler.post {
+                    if (selectOverlayView === sv && !sv.isUserDragging) {
+                        sv.setCandidateBoxes(screenBoxes)
                     }
                 }
+            } finally {
+                redetectBusy.set(false)
             }
         }
     }
@@ -948,6 +997,16 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         if (!overlaysVisible) return
 
         val nowNs = System.nanoTime()
+
+        // Live Tap-to-Track refresh (~9 fps) while selection overlay is open and user is not dragging
+        val selView = selectOverlayView
+        if (!trackingActive && pendingInitScreenBox == null && selView != null && tapToTrack && !selView.isUserDragging) {
+            if (nowNs - lastTapRefreshNs >= 110_000_000L) {
+                lastTapRefreshNs = nowNs
+                triggerTapToTrackRefresh(gpu, selView)
+            }
+            return
+        }
 
         if (!trackingActive && pendingInitScreenBox == null && nowNs - lastRoiDetectNs >= 2_500_000_000L) {
             lastRoiDetectNs = nowNs

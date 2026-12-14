@@ -101,7 +101,8 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private var boxListener: OnBoxSelectedListener? = null
     private var selectMode = false
-    private var isDragging = false
+    @Volatile private var isDragging = false
+    val isUserDragging: Boolean get() = isDragging
     private var downX = 0f
     private var downY = 0f
 
