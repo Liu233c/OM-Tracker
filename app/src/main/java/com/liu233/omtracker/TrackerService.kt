@@ -333,16 +333,75 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     override fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean) {}
     override fun onStateChanged(state: String, ready: Boolean, mtu: Int) {}
 
+    private var pendingShootTask: Runnable? = null
+    private var pendingSwitchTask: Runnable? = null
+    private var lastShootBtnMs = 0L
+    private var lastSwitchBtnMs = 0L
+
     override fun onHardwareButton(buttonCode: Int) {
         if (!overlaysVisible) return
         uiHandler.post {
-            if (!GimbalKeyAccessibilityService.isEnabled) {
-                Toast.makeText(this, "请在 OM Tracker「设置」中开启手柄按键映射（无障碍）", Toast.LENGTH_SHORT).show()
-                return@post
-            }
+            val now = System.currentTimeMillis()
+            val chordWindowMs = 240L
             when (buttonCode) {
-                0x01 -> GimbalKeyAccessibilityService.triggerShutter(screenW, screenH)
-                0x10 -> GimbalKeyAccessibilityService.triggerSwitchCamera(screenW, screenH)
+                0x01 -> {
+                    if (pendingSwitchTask != null && now - lastSwitchBtnMs <= chordWindowMs) {
+                        uiHandler.removeCallbacks(pendingSwitchTask!!)
+                        pendingSwitchTask = null
+                        lastShootBtnMs = 0L
+                        lastSwitchBtnMs = 0L
+                        if (trackingActive) {
+                            stopTrackingTarget()
+                            Toast.makeText(this, "已停止追踪", Toast.LENGTH_SHORT).show()
+                        }
+                        return@post
+                    }
+                    lastShootBtnMs = now
+                    pendingShootTask?.let { uiHandler.removeCallbacks(it) }
+                    val task = Runnable {
+                        pendingShootTask = null
+                        if (!GimbalKeyAccessibilityService.isEnabled) {
+                            Toast.makeText(this, "请在 OM Tracker「设置」中开启手柄按键映射（无障碍）", Toast.LENGTH_SHORT).show()
+                        } else {
+                            GimbalKeyAccessibilityService.triggerShutter(screenW, screenH)
+                        }
+                    }
+                    if (trackingActive) {
+                        pendingShootTask = task
+                        uiHandler.postDelayed(task, chordWindowMs)
+                    } else {
+                        task.run()
+                    }
+                }
+                0x10 -> {
+                    if (pendingShootTask != null && now - lastShootBtnMs <= chordWindowMs) {
+                        uiHandler.removeCallbacks(pendingShootTask!!)
+                        pendingShootTask = null
+                        lastShootBtnMs = 0L
+                        lastSwitchBtnMs = 0L
+                        if (trackingActive) {
+                            stopTrackingTarget()
+                            Toast.makeText(this, "已停止追踪", Toast.LENGTH_SHORT).show()
+                        }
+                        return@post
+                    }
+                    lastSwitchBtnMs = now
+                    pendingSwitchTask?.let { uiHandler.removeCallbacks(it) }
+                    val task = Runnable {
+                        pendingSwitchTask = null
+                        if (!GimbalKeyAccessibilityService.isEnabled) {
+                            Toast.makeText(this, "请在 OM Tracker「设置」中开启手柄按键映射（无障碍）", Toast.LENGTH_SHORT).show()
+                        } else {
+                            GimbalKeyAccessibilityService.triggerSwitchCamera(screenW, screenH)
+                        }
+                    }
+                    if (trackingActive) {
+                        pendingSwitchTask = task
+                        uiHandler.postDelayed(task, chordWindowMs)
+                    } else {
+                        task.run()
+                    }
+                }
             }
         }
     }
@@ -427,6 +486,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             setOverlaysVisibility(true)
             uiHandler.postDelayed({ launchSystemCamera() }, 80L)
             uiHandler.removeCallbacks(fgMonitorTask)
+        pendingShootTask?.let { uiHandler.removeCallbacks(it) }; pendingShootTask = null
+        pendingSwitchTask?.let { uiHandler.removeCallbacks(it) }; pendingSwitchTask = null
             uiHandler.postDelayed(fgMonitorTask, 2000)
             return START_NOT_STICKY
         }
@@ -452,6 +513,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         uiHandler.postDelayed({ launchSystemCamera() }, 120L)
 
         uiHandler.removeCallbacks(fgMonitorTask)
+        pendingShootTask?.let { uiHandler.removeCallbacks(it) }; pendingShootTask = null
+        pendingSwitchTask?.let { uiHandler.removeCallbacks(it) }; pendingSwitchTask = null
         uiHandler.postDelayed(fgMonitorTask, 2000)
         return START_NOT_STICKY
     }
@@ -1252,10 +1315,14 @@ class TrackerService : Service(), GimbalBleClient.Listener {
                 val refCapCy = lastGoodCapCy
                 val refInitW = initCapW
                 val refInitH = initCapH
+                val refVelX = velCapX
+                val refVelY = velCapY
                 redetectHandler.post {
                     try {
                         if (trackingActive && trackingSessionId == mySession) {
-                            val res = runHybridReDetection(t, snap, curLost, refCapCx, refCapCy, refInitW, refInitH)
+                            val res = runHybridReDetection(
+                                t, snap, curLost, refCapCx, refCapCy, refInitW, refInitH, refVelX, refVelY
+                            )
                             if (res != null && trackingActive && trackingSessionId == mySession) {
                                 redetectPendingBox = null
                                 redetectHits = 0
@@ -1465,12 +1532,27 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             val syAdj = (0.5f + errY).coerceIn(0.02f, 0.98f)
 
             val effAxis = if (axisMode == 0) detectedAxis else axisMode
+            val isScreenLand = screenW > screenH
             val gcx: Float; val gcy: Float; val gw: Float; val gh: Float
-            when (effAxis) {
-                1 -> { gcx = syAdj; gcy = 1f - sxAdj; gw = vh; gh = vw }
-                2 -> { gcx = 1f - syAdj; gcy = sxAdj; gw = vh; gh = vw }
-                3 -> { gcx = sxAdj; gcy = syAdj; gw = vw; gh = vh }
-                else -> { gcx = 1f - sxAdj; gcy = 1f - syAdj; gw = vw; gh = vh }
+            if (!isScreenLand) {
+                // System camera locks its display buffer to portrait (W < H) even when the gimbal rotates
+                // physically to landscape:
+                // - effAxis 1 (roll ≈ -90°, portrait upright): gcx = sy, gcy = 1-sx (hardware verified)
+                // - effAxis 3 (roll ≈ 0°, phone rotated 90° CW, top on RIGHT, targetRot = -90°):
+                //     world-right = 1-sy, world-down = sx -> gcx = 1-sy, gcy = sx
+                // - effAxis 4 (roll ≈ ±180°, phone rotated 90° CCW, top on LEFT, targetRot = +90°):
+                //     world-right = sy, world-down = 1-sx -> gcx = sy, gcy = 1-sx
+                when (effAxis) {
+                    1, 4 -> { gcx = syAdj; gcy = 1f - sxAdj; gw = vh; gh = vw }
+                    else -> { gcx = 1f - syAdj; gcy = sxAdj; gw = vh; gh = vw }
+                }
+            } else {
+                when (effAxis) {
+                    1 -> { gcx = syAdj; gcy = 1f - sxAdj; gw = vh; gh = vw }
+                    2 -> { gcx = 1f - syAdj; gcy = sxAdj; gw = vh; gh = vw }
+                    3 -> { gcx = sxAdj; gcy = syAdj; gw = vw; gh = vh }
+                    else -> { gcx = 1f - sxAdj; gcy = 1f - syAdj; gw = vw; gh = vh }
+                }
             }
             ble.sendVotBox(lostFrames <= 8, gcx, gcy, gw, gh)
         }
@@ -1567,7 +1649,9 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         refCapCx: Float,
         refCapCy: Float,
         refInitW: Float,
-        refInitH: Float
+        refInitH: Float,
+        refVelCapX: Float,
+        refVelCapY: Float
     ): VisualTracker.Result? {
         var bestCand: VisualTracker.Result? = null
         var bestAppSim = 0f
@@ -1611,13 +1695,35 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             }
         }
 
-        // Prong 1: Local probe at last-known position
+        // Prong 1: Local + directional motion / edge-reentry priority probe before global scan
+        val refAsyncCx = refCapCx * aScaleX
+        val refAsyncCy = refCapCy * aScaleY
         if (refCapCx > 0f && refCapCy > 0f) {
             val localProbe = t.probeAt(
                 buf, aw, ah, rowStride, pixelStride,
-                refCapCx * aScaleX, refCapCy * aScaleY, initAsyncW, initAsyncH, cleanRoi
+                refAsyncCx, refAsyncCy, initAsyncW, initAsyncH, cleanRoi
             )
             consider(localProbe, minScore = 0.54f, minApp = 0.40f, classMatched = false)
+
+            if (bestCand == null || bestCand!!.score < 0.72f) {
+                val velAsyncX = refVelCapX * aScaleX
+                val velAsyncY = refVelCapY * aScaleY
+                val speed = kotlin.math.hypot(velAsyncX.toDouble(), velAsyncY.toDouble()).toFloat()
+                if (speed > 18f) {
+                    val dirX = velAsyncX / speed
+                    val dirY = velAsyncY / speed
+                    val step = max(cleanRoi.width() * 0.22f, max(initAsyncW, initAsyncH) * 1.15f)
+                    val padX = minOf(cleanRoi.width() * 0.25f, initAsyncW * 0.45f)
+                    val padY = minOf(cleanRoi.height() * 0.25f, initAsyncH * 0.45f)
+                    val fwdCx = (refAsyncCx + dirX * step).coerceIn(cleanRoi.left + padX, cleanRoi.right - padX)
+                    val fwdCy = (refAsyncCy + dirY * step).coerceIn(cleanRoi.top + padY, cleanRoi.bottom - padY)
+                    val fwdProbe = t.probeAt(
+                        buf, aw, ah, rowStride, pixelStride,
+                        fwdCx, fwdCy, initAsyncW, initAsyncH, cleanRoi
+                    )
+                    consider(fwdProbe, minScore = 0.54f, minApp = 0.40f, classMatched = false)
+                }
+            }
         }
 
         // Prong 2: Multi-scale global grid (4x4 for small targets, 3x3 for normal)
@@ -1656,8 +1762,17 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             } else {
                 dets
             }
+            val roiDiag = max(1f, kotlin.math.hypot(cleanRoi.width().toDouble(), cleanRoi.height().toDouble()).toFloat())
             val topCands = prioritized.map { d ->
-                d to appearance.match(buf, aw, ah, rowStride, pixelStride, d.box)
+                val app = appearance.match(buf, aw, ah, rowStride, pixelStride, d.box)
+                val proxBonus = if (refCapCx > 0f && refCapCy > 0f) {
+                    val dist = kotlin.math.hypot(
+                        (d.box.centerX() - refAsyncCx).toDouble(),
+                        (d.box.centerY() - refAsyncCy).toDouble()
+                    ).toFloat()
+                    0.12f * (1f - (dist / roiDiag).coerceIn(0f, 1f))
+                } else 0f
+                d to (app + proxBonus)
             }.sortedByDescending { it.second }.take(3)
 
             for ((det, _) in topCands) {
@@ -1705,6 +1820,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         runCatching { powerManager?.removeThermalStatusListener(thermalListener) }
         ble.removeListener(this)
         uiHandler.removeCallbacks(fgMonitorTask)
+        pendingShootTask?.let { uiHandler.removeCallbacks(it) }; pendingShootTask = null
+        pendingSwitchTask?.let { uiHandler.removeCallbacks(it) }; pendingSwitchTask = null
         trackingSessionId++
         trackingActive = false
         pendingInitScreenBox = null

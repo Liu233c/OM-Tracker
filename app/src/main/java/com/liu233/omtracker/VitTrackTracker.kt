@@ -232,8 +232,20 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
             }
         }
 
-        // Guarded dual-template online update directly from GPU texture + NEON
-        if (!isSmallTarget && score >= 0.84f && res.peakMargin >= 0.24f && anchorAppSim >= 0.64f) {
+        // Guarded dual-template online update directly from GPU texture + NEON:
+        // Require target strictly inside safe interior (not edge-clipped) + stable aspect ratio to prevent drift.
+        val safeMarginX = roi.width() * 0.04f
+        val safeMarginY = roi.height() * 0.04f
+        val inSafeInterior = (cx - bw * 0.5f >= roi.left + safeMarginX) &&
+            (cx + bw * 0.5f <= roi.right - safeMarginX) &&
+            (cy - bh * 0.5f >= roi.top + safeMarginY) &&
+            (cy + bh * 0.5f <= roi.bottom - safeMarginY)
+        val curAspect = bw / max(1f, bh)
+        val initAspect = initBw / max(1f, initBh)
+        val aspectDrift = max(curAspect / max(1e-3f, initAspect), initAspect / max(1e-3f, curAspect))
+        if (!isSmallTarget && inSafeInterior && aspectDrift <= 1.25f &&
+            score >= 0.84f && res.peakMargin >= 0.24f && anchorAppSim >= 0.64f
+        ) {
             stableHighConfFrames++
             if (stableHighConfFrames >= DYN_UPDATE_STABLE_FRAMES) {
                 val scaleRatio = (bw * bh) / max(1f, initBw * initBh)

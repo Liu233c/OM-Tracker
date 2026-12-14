@@ -31,6 +31,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache NCNN Android Vulkan SDK
+        uses: actions/cache@v4
+        with:
+          path: .ncnn-vulkan/20261020-shared
+          key: ncnn-android-vulkan-shared-20261020
+
       - name: Decode release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
