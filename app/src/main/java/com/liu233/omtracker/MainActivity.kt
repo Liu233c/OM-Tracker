@@ -97,7 +97,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var useDeepReId by mutableStateOf(true)
     private var recordEcoMode by mutableStateOf(false)
     private var adaptiveFps by mutableStateOf(true)
-    private var tapToTrack by mutableStateOf(true)
     private var lastDeviceAddr by mutableStateOf("")
     private var lastDeviceName by mutableStateOf("")
     private var showScanDialog by mutableStateOf(false)
@@ -138,7 +137,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 putExtra(TrackerService.EXTRA_USE_DEEP_REID, useDeepReId)
                 putExtra(TrackerService.EXTRA_RECORD_ECO, recordEcoMode)
                 putExtra(TrackerService.EXTRA_ADAPTIVE_FPS, adaptiveFps)
-                putExtra(TrackerService.EXTRA_TAP_TO_TRACK, tapToTrack)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svc)
@@ -813,12 +811,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         selectedIndex = trackSpeedIndex,
                         onSelectedIndexChange = { idx -> trackSpeedIndex = idx; savePrefs() }
                     )
-                    SuperSwitch(
-                        checked = tapToTrack,
-                        onCheckedChange = { tapToTrack = it; savePrefs() },
-                        title = "点选即锁",
-                        summary = "框选时自动标出人像与物体，轻点圆点锁定，仍可自由拖框"
-                    )
                 }
             }
 
@@ -1012,7 +1004,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         useDeepReId = sp.getBoolean("use_deep_reid", true)
         recordEcoMode = sp.getBoolean("record_eco", false)
         adaptiveFps = sp.getBoolean("adaptive_fps", true)
-        tapToTrack = sp.getBoolean("tap_to_track", true)
         lastDeviceAddr = sp.getString("last_dev_addr", "") ?: ""
         lastDeviceName = sp.getString("last_dev_name", "") ?: ""
     }
@@ -1028,7 +1019,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             .putBoolean("use_deep_reid", useDeepReId)
             .putBoolean("record_eco", recordEcoMode)
             .putBoolean("adaptive_fps", adaptiveFps)
-            .putBoolean("tap_to_track", tapToTrack)
             .putString("last_dev_addr", lastDeviceAddr)
             .putString("last_dev_name", lastDeviceName)
             .apply()

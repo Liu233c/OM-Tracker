@@ -57,7 +57,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         const val EXTRA_USE_DEEP_REID = "use_deep_reid"
         const val EXTRA_RECORD_ECO    = "record_eco"
         const val EXTRA_ADAPTIVE_FPS  = "adaptive_fps"
-        const val EXTRA_TAP_TO_TRACK  = "tap_to_track"
 
         private const val FALLBACK_CAMERA_PKG = "com.android.camera"
         private val IGNORED_TRANSIENT_PKGS = setOf(
@@ -138,7 +137,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     @Volatile private var useDeepReId = true
     @Volatile private var recordEcoMode = false
     @Volatile private var adaptiveFps = true
-    @Volatile private var tapToTrack = true
     @Volatile private var axisMode = 0 // 0=自动, 1=竖屏A, 2=竖屏B, 3=横屏A, 4=横屏B
     @Volatile private var detectedAxis = 1 // 1=竖屏A, 2=竖屏B, 3=横屏A, 4=横屏B
     @Volatile private var isLandscapePhysical = false
@@ -162,7 +160,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
     private var lastTrackFrameNs = 0L
     private var lastHudUpdateNs = 0L
     private var lastRoiDetectNs = 0L
-    private var lastTapRefreshNs = 0L
     private var highMotionHoldUntilNs = 0L
     private var cachedHud = ""
     private var fpsWindowStartNs = 0L
@@ -380,7 +377,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         useDeepReId = intent.getBooleanExtra(EXTRA_USE_DEEP_REID, true)
         recordEcoMode = intent.getBooleanExtra(EXTRA_RECORD_ECO, false)
         adaptiveFps = intent.getBooleanExtra(EXTRA_ADAPTIVE_FPS, true)
-        tapToTrack = intent.getBooleanExtra(EXTRA_TAP_TO_TRACK, true)
 
         if (resData == null) {
             Toast.makeText(this, "未获得录屏授权", Toast.LENGTH_SHORT).show()
@@ -781,49 +777,8 @@ class TrackerService : Service(), GimbalBleClient.Listener {
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
         selectOverlayView = sv
-        lastTapRefreshNs = 0L
         updateSelectHighlight(true)
         runCatching { wm.addView(sv, sp) }
-
-        // Immediately trigger first Tap-to-Track detection; subsequent frames refresh live in onGpuFrameAvailable()
-        if (tapToTrack) {
-            visionHandler.post {
-                val gpu = gpuCapture ?: return@post
-                triggerTapToTrackRefresh(gpu, sv)
-            }
-        }
-    }
-
-    private fun triggerTapToTrackRefresh(gpu: GpuFrameCapture, sv: OverlayView) {
-        if (selectOverlayView !== sv || sv.isUserDragging) return
-        val yolo = yoloDetector ?: return
-        if (!yolo.isAvailable) return
-        if (!redetectBusy.compareAndSet(false, true)) return
-        val snap = readAsyncSnapshotFromGpu(gpu)
-        val sxToScreen = 1f / scaleX
-        val syToScreen = 1f / scaleY
-        redetectHandler.post {
-            try {
-                if (selectOverlayView !== sv || sv.isUserDragging) return@post
-                val dets = yolo.detect(snap.buf, snap.rowStride, snap.pixelStride, snap.vfAsync, 0.34f)
-                val screenBoxes = dets.take(6).map { d ->
-                    val capBox = asyncToCap(d.box, snap)
-                    RectF(
-                        capBox.left * sxToScreen,
-                        capBox.top * syToScreen,
-                        capBox.right * sxToScreen,
-                        capBox.bottom * syToScreen
-                    )
-                }
-                uiHandler.post {
-                    if (selectOverlayView === sv && !sv.isUserDragging) {
-                        sv.setCandidateBoxes(screenBoxes)
-                    }
-                }
-            } finally {
-                redetectBusy.set(false)
-            }
-        }
     }
 
     private fun dismissSelectOverlay() {
@@ -997,16 +952,6 @@ class TrackerService : Service(), GimbalBleClient.Listener {
         if (!overlaysVisible) return
 
         val nowNs = System.nanoTime()
-
-        // Live Tap-to-Track refresh (~9 fps) while selection overlay is open and user is not dragging
-        val selView = selectOverlayView
-        if (!trackingActive && pendingInitScreenBox == null && selView != null && tapToTrack && !selView.isUserDragging) {
-            if (nowNs - lastTapRefreshNs >= 110_000_000L) {
-                lastTapRefreshNs = nowNs
-                triggerTapToTrackRefresh(gpu, selView)
-            }
-            return
-        }
 
         if (!trackingActive && pendingInitScreenBox == null && nowNs - lastRoiDetectNs >= 2_500_000_000L) {
             lastRoiDetectNs = nowNs

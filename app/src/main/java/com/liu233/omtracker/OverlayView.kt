@@ -70,26 +70,6 @@ class OverlayView(ctx: Context) : View(ctx) {
         textAlign = Paint.Align.CENTER
     }
 
-    // Tap-to-Track candidate proposal styling (subtle translucent box + center target dot)
-    private val candBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(1.8f)
-        color = Color.argb(170, 255, 255, 255)
-    }
-    private val candDotHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.argb(130, 0, 0, 0)
-    }
-    private val candDotRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = dp(2.0f)
-        color = Color.argb(235, 255, 255, 255)
-    }
-    private val candDotCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.parseColor("#34C759")
-    }
-
     // Reusable drawing geometry (zero allocations in onDraw!)
     private val bracketPath = Path()
     private val arcRect = RectF()
@@ -101,8 +81,7 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private var boxListener: OnBoxSelectedListener? = null
     private var selectMode = false
-    @Volatile private var isDragging = false
-    val isUserDragging: Boolean get() = isDragging
+    private var isDragging = false
     private var downX = 0f
     private var downY = 0f
 
@@ -110,13 +89,6 @@ class OverlayView(ctx: Context) : View(ctx) {
     private var trackScore = 0f
     private var hudLine = "待机 · 点击下方「框选」锁定目标"
     private var hudRotationDeg = 0f
-    private val candidateBoxes = ArrayList<RectF>()
-
-    fun setCandidateBoxes(boxes: List<RectF>) {
-        candidateBoxes.clear()
-        for (b in boxes) candidateBoxes.add(RectF(b))
-        postInvalidate()
-    }
 
     fun setHudRotation(deg: Float) {
         if (hudRotationDeg != deg) {
@@ -138,7 +110,6 @@ class OverlayView(ctx: Context) : View(ctx) {
         selectMode = enabled
         isDragging = false
         dragRect.setEmpty()
-        if (!enabled) candidateBoxes.clear()
         postInvalidate()
     }
 
@@ -188,40 +159,17 @@ class OverlayView(ctx: Context) : View(ctx) {
                     selectMode = false
                     val chosen = RectF(dragRect)
                     dragRect.setEmpty()
-                    val isDragBox = chosen.width() >= dp(10f) && chosen.height() >= dp(10f)
-                    val tapHit = if (!isDragBox && event.actionMasked == MotionEvent.ACTION_UP) {
-                        findTappedCandidate(ex, ey)
-                    } else {
-                        null
-                    }
-                    candidateBoxes.clear()
                     invalidate()
-                    when {
-                        isDragBox -> boxListener?.onBoxSelected(chosen)
-                        tapHit != null -> boxListener?.onBoxSelected(tapHit)
-                        else -> boxListener?.onBoxSelected(null)
+                    if (chosen.width() >= dp(10f) && chosen.height() >= dp(10f)) {
+                        boxListener?.onBoxSelected(chosen)
+                    } else {
+                        boxListener?.onBoxSelected(null)
                     }
                 }
                 return true
             }
         }
         return false
-    }
-
-    private fun findTappedCandidate(x: Float, y: Float): RectF? {
-        val slop = dp(12f)
-        var best: RectF? = null
-        var bestArea = Float.MAX_VALUE
-        for (c in candidateBoxes) {
-            if (x >= c.left - slop && x <= c.right + slop && y >= c.top - slop && y <= c.bottom + slop) {
-                val area = c.width() * c.height()
-                if (area < bestArea) {
-                    bestArea = area
-                    best = RectF(c)
-                }
-            }
-        }
-        return best
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -256,31 +204,13 @@ class OverlayView(ctx: Context) : View(ctx) {
             canvas.restore()
         }
 
-        // Image 1: Mimo drag-selection white rounded box + Tap-to-Track candidate dots
+        // Image 1: Mimo drag-selection white rounded box
         if (selectMode) {
             val bannerTop = vfTop + dp(14f)
-            val hintMsg = if (candidateBoxes.isNotEmpty()) {
-                "点击圆点快速锁定，或拖动框选任意目标"
-            } else {
-                "拖动框选任意目标"
-            }
-            val bannerHalfW = min(w * 0.46f, hintTextPaint.measureText(hintMsg) * 0.5f + dp(18f))
-            bannerRect.set(w * 0.5f - bannerHalfW, bannerTop, w * 0.5f + bannerHalfW, bannerTop + dp(32f))
+            bannerRect.set(dp(48f), bannerTop, w - dp(48f), bannerTop + dp(32f))
             canvas.drawRoundRect(bannerRect, dp(16f), dp(16f), hintBgPaint)
             val hfm = hintTextPaint.fontMetrics
-            canvas.drawText(hintMsg, w * 0.5f, bannerRect.centerY() - (hfm.ascent + hfm.descent) * 0.5f, hintTextPaint)
-
-            if (!isDragging && candidateBoxes.isNotEmpty()) {
-                for (c in candidateBoxes) {
-                    val cr = min(dp(12f), min(c.width(), c.height()) * 0.22f)
-                    canvas.drawRoundRect(c, cr, cr, candBoxPaint)
-                    val cx = c.centerX()
-                    val cy = c.centerY()
-                    canvas.drawCircle(cx, cy, dp(11f), candDotHaloPaint)
-                    canvas.drawCircle(cx, cy, dp(9.5f), candDotRingPaint)
-                    canvas.drawCircle(cx, cy, dp(4.0f), candDotCorePaint)
-                }
-            }
+            canvas.drawText("拖动框选任意目标", w * 0.5f, bannerRect.centerY() - (hfm.ascent + hfm.descent) * 0.5f, hintTextPaint)
 
             if (isDragging && !dragRect.isEmpty) {
                 val r = min(dp(14f), min(dragRect.width(), dragRect.height()) * 0.25f)
