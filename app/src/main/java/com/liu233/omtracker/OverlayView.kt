@@ -89,6 +89,11 @@ class OverlayView(ctx: Context) : View(ctx) {
     private var trackScore = 0f
     private var hudLine = "待机 · 点击下方「框选」锁定目标"
     private var hudRotationDeg = 0f
+    var hudVisible = true
+        set(value) {
+            field = value
+            postInvalidate()
+        }
 
     fun setHudRotation(deg: Float) {
         if (hudRotationDeg != deg) {
@@ -134,7 +139,9 @@ class OverlayView(ctx: Context) : View(ctx) {
         if (!selectMode) return false
         val vfTop = if (viewfinderRect.isEmpty) 0f else viewfinderRect.top
         val vfBottom = if (viewfinderRect.isEmpty) height.toFloat() else viewfinderRect.bottom
-        val ex = event.x.coerceIn(0f, width.toFloat())
+        val vfLeft = if (viewfinderRect.isEmpty) 0f else viewfinderRect.left
+        val vfRight = if (viewfinderRect.isEmpty) width.toFloat() else viewfinderRect.right
+        val ex = event.x.coerceIn(vfLeft, vfRight)
         val ey = event.y.coerceIn(vfTop, vfBottom)
 
         when (event.actionMasked) {
@@ -153,11 +160,16 @@ class OverlayView(ctx: Context) : View(ctx) {
                 }
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                setSelectMode(false)
+                boxListener?.onBoxSelected(null)
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
                 if (isDragging) {
                     isDragging = false
                     selectMode = false
-                    val chosen = RectF(dragRect)
+                    val chosen = RectF(min(downX, ex), min(downY, ey), max(downX, ex), max(downY, ey))
                     dragRect.setEmpty()
                     invalidate()
                     if (chosen.width() >= dp(10f) && chosen.height() >= dp(10f)) {
@@ -178,7 +190,7 @@ class OverlayView(ctx: Context) : View(ctx) {
         val vfTop = if (viewfinderRect.isEmpty) height * 0.125f else viewfinderRect.top
 
         // Subtle HUD pill placed inside top black bar (hidden completely when hudLine is blank)
-        if (hudLine.isNotEmpty()) {
+        if (hudVisible && hudLine.isNotEmpty()) {
             val tw = hudTextPaint.measureText(hudLine)
             val padH = dp(10f)
             val hudH = dp(22f)
@@ -237,9 +249,13 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     private fun drawRoundedBrackets(canvas: Canvas, r: RectF) {
         val minDim = min(r.width(), r.height())
+        // Projection includes the overlay. A full-size halo can cover most of
+        // a small subject and leave a dark copy of the previous box.
+        bracketPaint.strokeWidth = min(dp(3.4f), max(2f, minDim * .065f))
+        bracketHaloPaint.strokeWidth = min(dp(5.8f), bracketPaint.strokeWidth * 1.7f)
         val radius = min(dp(14f), minDim * 0.24f)
-        val armX = min(dp(22f), r.width() * 0.32f).coerceAtLeast(radius + dp(2f))
-        val armY = min(dp(22f), r.height() * 0.32f).coerceAtLeast(radius + dp(2f))
+        val armX = min(dp(22f), r.width() * 0.32f).coerceAtLeast(radius)
+        val armY = min(dp(22f), r.height() * 0.32f).coerceAtLeast(radius)
         val d = radius * 2f
 
         bracketPath.reset()

@@ -19,9 +19,13 @@
     <!-- Overlay, MediaProjection & Foreground App Detection -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <!-- Users explicitly grant the usage access app-op in Settings.ACTION_USAGE_ACCESS_SETTINGS. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <queries>
         <package android:name="com.android.camera" />
@@ -34,10 +38,15 @@
     </queries>
 
     <application
-        android:label="OM Tracker"
+        android:label="${appLabel}"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:allowBackup="false"
         android:largeHeap="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <!-- Optional GPU delegate for the locally imported Mimo runtime. -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
 
         <activity
             android:name=".MainActivity"
@@ -50,6 +59,14 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".MimoService"
+            android:exported="false"
+            android:process=":mimo" />
+        <service
+            android:name=".GimbalConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
         <service
             android:name=".TrackerService"
             android:exported="false"

@@ -45,10 +45,11 @@ class GpuFrameCapture(
         private const val VERT_SHADER = """
             attribute vec2 aPos;
             attribute vec2 aUv;
+            uniform bool uRotateClockwise;
             varying vec2 vUv;
             void main() {
                 gl_Position = vec4(aPos, 0.0, 1.0);
-                vUv = aUv;
+                vUv = uRotateClockwise ? vec2(aUv.y, 1.0 - aUv.x) : aUv;
             }
         """
 
@@ -110,12 +111,18 @@ class GpuFrameCapture(
                     float cL = luma(col.rgb);
                     vec4 up = sampleScreen(uv - vec2(0.0, uAfStep.y));
                     vec4 dn = sampleScreen(uv + vec2(0.0, uAfStep.y));
-                    if (cL - max(luma(up.rgb), luma(dn.rgb)) > 0.20) {
+                    // A focus bracket is a continuous line. Keep bright strokes on
+                    // a small moving subject unless the ridge extends both ways.
+                    if (cL - max(luma(up.rgb), luma(dn.rgb)) > 0.20 &&
+                        isCamAfColor(sampleScreen(uv - vec2(2.0 * uAfStep.x, 0.0)).rgb) &&
+                        isCamAfColor(sampleScreen(uv + vec2(2.0 * uAfStep.x, 0.0)).rgb)) {
                         col = 0.5 * (up + dn);
                     } else {
                         vec4 lt = sampleScreen(uv - vec2(uAfStep.x, 0.0));
                         vec4 rt = sampleScreen(uv + vec2(uAfStep.x, 0.0));
-                        if (cL - max(luma(lt.rgb), luma(rt.rgb)) > 0.20) {
+                        if (cL - max(luma(lt.rgb), luma(rt.rgb)) > 0.20 &&
+                            isCamAfColor(sampleScreen(uv - vec2(0.0, 2.0 * uAfStep.y)).rgb) &&
+                            isCamAfColor(sampleScreen(uv + vec2(0.0, 2.0 * uAfStep.y)).rgb)) {
                             col = 0.5 * (lt + rt);
                         }
                     }
@@ -158,6 +165,7 @@ class GpuFrameCapture(
     private var aUvLoc = 0
     private var uStMatrixLoc = 0
     private var uCropRectLoc = 0
+    private var uRotateClockwiseLoc = 0
     private var uEraseBoxLoc = 0
     private var uEraseBandLoc = 0
     private var uAfStepLoc = 0
@@ -245,6 +253,7 @@ class GpuFrameCapture(
         aUvLoc = GLES20.glGetAttribLocation(program, "aUv")
         uStMatrixLoc = GLES20.glGetUniformLocation(program, "uStMatrix")
         uCropRectLoc = GLES20.glGetUniformLocation(program, "uCropRect")
+        uRotateClockwiseLoc = GLES20.glGetUniformLocation(program, "uRotateClockwise")
         uEraseBoxLoc = GLES20.glGetUniformLocation(program, "uEraseBox")
         uEraseBandLoc = GLES20.glGetUniformLocation(program, "uEraseBand")
         uAfStepLoc = GLES20.glGetUniformLocation(program, "uAfStep")
@@ -283,15 +292,17 @@ class GpuFrameCapture(
     }
 
     private fun ensureFboSize(w: Int, h: Int) {
-        if (fboW == w && fboH == h) return
-        fboW = w
-        fboH = h
+        // Viewport and glReadPixels already use the requested sub-rectangle.
+        // Reuse storage when alternating a small guide patch and a model input.
+        if (fboW >= w && fboH >= h) return
+        fboW = maxOf(fboW, w)
+        fboH = maxOf(fboH, h)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexId)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, fboW, fboH, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
         GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, fboTexId, 0)
     }
@@ -325,7 +336,8 @@ class GpuFrameCapture(
     private fun renderCropToFbo(
         u0: Float, v0: Float, u1: Float, v1: Float,
         outW: Int, outH: Int,
-        eraseNormBox: RectF?, eraseBandPx: Float
+        eraseNormBox: RectF?, eraseBandPx: Float,
+        rotateClockwise: Boolean = false
     ) {
         ensureFboSize(outW, outH)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
@@ -337,10 +349,13 @@ class GpuFrameCapture(
 
         GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES20.glUniform4f(uCropRectLoc, u0, v0, u1 - u0, v1 - v0)
+        GLES20.glUniform1i(uRotateClockwiseLoc, if (rotateClockwise) 1 else 0)
         GLES20.glUniform2f(uAfStepLoc, 5.5f / width, 5.5f / height)
         if (eraseNormBox != null && !eraseNormBox.isEmpty) {
             GLES20.glUniform4f(uEraseBoxLoc, eraseNormBox.left, eraseNormBox.top, eraseNormBox.right, eraseNormBox.bottom)
-            GLES20.glUniform2f(uEraseBandLoc, eraseBandPx / width, eraseBandPx / height)
+            val shorter = minOf(eraseNormBox.width() * width, eraseNormBox.height() * height)
+            val band = minOf(eraseBandPx, maxOf(4f, shorter * .15f))
+            GLES20.glUniform2f(uEraseBandLoc, band / width, band / height)
         } else {
             GLES20.glUniform4f(uEraseBoxLoc, 0f, 0f, -1f, 0f)
             GLES20.glUniform2f(uEraseBandLoc, 0f, 0f)
@@ -365,9 +380,10 @@ class GpuFrameCapture(
         outW: Int, outH: Int,
         outBuf: ByteBuffer,
         eraseNormBox: RectF? = null,
-        eraseBandPx: Float = 14f
+        eraseBandPx: Float = 14f,
+        rotateClockwise: Boolean = false
     ) {
-        renderCropToFbo(u0, v0, u1, v1, outW, outH, eraseNormBox, eraseBandPx)
+        renderCropToFbo(u0, v0, u1, v1, outW, outH, eraseNormBox, eraseBandPx, rotateClockwise)
         if (isGles3) GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         outBuf.clear()
         GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, outBuf)

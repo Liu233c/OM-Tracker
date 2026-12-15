@@ -62,6 +62,24 @@ val keystoreProperties = Properties().apply {
     }
 }
 
+// Use the existing example photograph only for the on-device Debug replay.
+abstract class PrepareReplayImages : DefaultTask() {
+    @get:InputFile abstract val photo: RegularFileProperty
+    @get:OutputDirectory abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun copyFixture() {
+        photo.get().asFile.copyTo(output.file("tracking_camera.jpg").get().asFile, overwrite = true)
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+    val images = tasks.register<PrepareReplayImages>("prepareReplayImages") {
+        photo.set(rootProject.layout.projectDirectory.file("docs/images/tracking_camera.jpg"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(images, PrepareReplayImages::output)
+}
+
 fun signingProp(envKey: String, propKey: String): String? =
     System.getenv(envKey)?.takeIf { it.isNotBlank() }
         ?: keystoreProperties.getProperty(propKey)?.takeIf { it.isNotBlank() }
@@ -70,13 +88,14 @@ android {
     namespace = "com.liu233.omtracker"
     compileSdk = 37
     compileSdkMinor = 0
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "com.liu233.omtracker"
         minSdk = 29
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.3.3"
+        versionCode = 14
+        versionName = "1.3.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -117,7 +136,14 @@ android {
     }
 
     buildTypes {
+        debug {
+            val replayOnly = providers.gradleProperty("omReplayOnly").orNull == "true"
+            applicationIdSuffix = if (replayOnly) ".replay" else ".debug"
+            manifestPlaceholders["appLabel"] = if (replayOnly) "OM Replay" else "OM Tracker Debug"
+            manifestPlaceholders["launcherEnabled"] = (!replayOnly).toString()
+        }
         release {
+            manifestPlaceholders["appLabel"] = "OM Tracker"
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -139,6 +165,7 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         compose = true
         buildConfig = true
     }
@@ -169,6 +196,8 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.mockito:mockito-core:5.14.2")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.navigationevent:navigationevent-compose:1.0.2")
     implementation("top.yukonga.miuix.kmp:miuix-android:0.8.8")

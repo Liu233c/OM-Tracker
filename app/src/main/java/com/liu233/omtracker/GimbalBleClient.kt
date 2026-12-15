@@ -2,27 +2,24 @@ package com.liu233.omtracker
 
 import android.annotation.SuppressLint
 import android.bluetooth.*
-import android.bluetooth.le.BluetoothLeScanner
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
+import android.util.Log
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 @SuppressLint("MissingPermission")
-class GimbalBleClient private constructor(private val ctx: Context) {
-
+class GimbalBleClient internal constructor(
+    private val context: Context,
+    private val ioHandler: Handler = Handler(HandlerThread("GimbalBleIO").apply { start() }.looper),
+    private val adapter: BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter,
+    private val nanoTime: () -> Long = System::nanoTime
+) {
     interface Listener {
-        fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean)
-        fun onStateChanged(state: String, ready: Boolean, mtu: Int)
+        fun onScanChanged(scan: ScanSnapshot) {}
+        fun onStateChanged(state: ConnectionState) {}
         fun onAttitude(yaw: Float, pitch: Float, roll: Float, mode: Int)
         fun onBattery(percent: Int, voltageMv: Int, tempC: Float) {}
         fun onGimbalParamsSynced(
@@ -33,15 +30,19 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             active: Boolean, progress: Int, statusText: String, finished: Boolean, success: Boolean
         ) {}
         fun onHardwareButton(buttonCode: Int) {}
+        fun onOrientationResult(message: String) {}
     }
 
     companion object {
-        val UUID_SERVICE_MAIN: UUID = UUID.fromString("0000fff0-0000-1000-8000-00805f9b34fb")
-        val UUID_CHAR_WRITE: UUID   = UUID.fromString("0000fff5-0000-1000-8000-00805f9b34fb")
-        val UUID_CHAR_NOTIFY: UUID  = UUID.fromString("0000fff4-0000-1000-8000-00805f9b34fb")
-        val UUID_SERVICE_GATT: UUID = UUID.fromString("00001801-0000-1000-8000-00805f9b34fb")
-        val UUID_CHAR_SVC_CHG: UUID = UUID.fromString("00002a05-0000-1000-8000-00805f9b34fb")
-        val UUID_CCCD: UUID         = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        private val UUID_SERVICE_GATT = bluetoothUuid("1801")
+        private val UUID_CHAR_SVC_CHG = bluetoothUuid("2a05")
+        private val UUID_CCCD = bluetoothUuid("2902")
+        private const val TAG = "OmGimbal"
+        private const val TRACKING_TIMEOUT_NS = 150_000_000L
+        // Mobile 7 idles at ~1 Hz even with a healthy 500 ms BLE heartbeat.
+        // Tolerate one lost notification and scheduler jitter before pausing.
+        private const val ATTITUDE_HOLD_NS = 2_200_000_000L
+        private const val ATTITUDE_TIMEOUT_NS = 3_000_000_000L
 
         @Volatile
         private var instance: GimbalBleClient? = null
@@ -52,27 +53,18 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             }
     }
 
-    private val adapter: BluetoothAdapter? =
-        (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-    private val ioThread = HandlerThread("GimbalBleIO").apply { start() }
-    private val ioHandler = Handler(ioThread.looper)
     private val listeners = CopyOnWriteArrayList<Listener>()
-
-    private var scanner: BluetoothLeScanner? = null
-    private var scanning = false
-    private val seenDevices = LinkedHashMap<String, BluetoothDevice>()
-
-    private var gatt: BluetoothGatt? = null
-    private var charWrite: BluetoothGattCharacteristic? = null
-    private var charNotify: BluetoothGattCharacteristic? = null
-    private var charSvcChg: BluetoothGattCharacteristic? = null
-
-    @Volatile var isReady: Boolean = false; private set
-    @Volatile var currentMtu: Int = 23; private set
-    @Volatile var currentState: String = "未连接"; private set
-    @Volatile var deviceName: String = ""; private set
-    @Volatile var deviceAddress: String = ""; private set
+    private val prefs = context.getSharedPreferences("om_tracker_prefs", Context.MODE_PRIVATE)
+    private val known = context.getSharedPreferences("verified_gimbals", Context.MODE_PRIVATE)
+    private val scanner = GimbalScanner(adapter, ioHandler) { scan ->
+        latestScan = scan
+        listeners.forEach { it.onScanChanged(scan) }
+    }
+    @Volatile private var latestScan = ScanSnapshot()
+    @Volatile var state = ConnectionState(); private set
+    val isReady get() = state.ready
     @Volatile var yaw: Float = 0f; private set
+    @Volatile var attitudeNs: Long = 0L; private set
     @Volatile var pitch: Float = 0f; private set
     @Volatile var roll: Float = -90f; private set
     @Volatile var workMode: Int = 2; private set
@@ -89,44 +81,72 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     @Volatile var spinShotEnabled: Boolean = false; private set
     @Volatile var pitchLocked: Boolean = false; private set // 0x04/0x50 id=0x04 (IsPitchLocked): 1=俯仰锁定, 0=云台跟随
 
-    private val seqGen = AtomicInteger(1)
-    private val txQueue = ConcurrentLinkedQueue<ByteArray>()
-    // Conflated single-slot buffer for high-rate 30Hz VOT tracking boxes (never accumulates stale lag!)
-    private val latestVotFrame = AtomicReference<ByteArray?>(null)
-    private val txInFlight = AtomicBoolean(false)
+    private var profile = GimbalProfile(GimbalModel.UNKNOWN)
+    private var gatt: BluetoothGatt? = null
+    private var charWrite: BluetoothGattCharacteristic? = null
+    private var charNotify: BluetoothGattCharacteristic? = null
+    private var currentMtu = 23
+    private var refreshedCache = false
+    private var decoder = BleDuml.Decoder()
+    private var seq = 1
+    private val txQueue = ArrayDeque<ByteArray>()
+    private var latestVotFrame: ByteArray? = null
+    private var pendingStop: ByteArray? = null
+    private var trackingDeadlineNs: Long? = null
+    // Runs on BLE I/O even when SurfaceTexture stops delivering frames or inference hangs.
+    private val trackingTimeout = object : Runnable {
+        override fun run() {
+            val remaining = (trackingDeadlineNs ?: return) - nanoTime()
+            if (remaining > 0) {
+                ioHandler.postDelayed(this, (remaining + 999_999L) / 1_000_000L)
+            } else {
+                if (BuildConfig.DEBUG) Log.d(TAG, "VOT stop timeout")
+                queueTrackingStop()
+                drainTxQueue()
+            }
+        }
+    }
+    private var trackingSent = false
+    private var txInFlight = false
+    private var rejectedWrites = 0
     private val txWatchdog = Runnable {
-        txInFlight.set(false)
+        txInFlight = false
         drainTxQueue()
     }
-
-    private val rxBuf = ByteArray(4096)
-    private var rxLen = 0
     private var keepaliveTick = 0
-    private var enablingSvcChg = false
+    private var lastHeartbeatNs = 0L
+    private var maxHeartbeatGapMs = 0L
+    private var heartbeatsSent = 0
+    private var maxAttitudeGapMs = 0L
+    private var attitudesReceived = 0
     private var prev0457Byte5 = 0
-
-    // Auto-reconnect state (bounded backoff on unexpected drops; cancelled on manual disconnect/scan)
-    @Volatile var autoReconnectEnabled: Boolean = true
-    @Volatile private var manualDisconnect = false
+    private var autoReconnect = true
+    private var startupAttempted = false
     private var reconnectAttempt = 0
-    private var reconnectTargetAddr = ""
-    private var reconnectTargetName = ""
+    private var verifiedSession = false
+    private var automaticAttempt = false
+    private var waitingForPeripheral = false
+    private var inBackground = true
+    private var motorSleepRequested = false
+    private var rollPaused = false
+    private var firmwareCalibrating = false
+    private class Rotation(val to: ShotOrientation, val startedNs: Long) {
+        var sentSeq: Int? = null
+        var settledNs: Long? = null
+    }
+    private var rotation: Rotation? = null
+    private val rotationTimeout = Runnable { finishRotation("横竖切换超时，未确认到位") }
     private val reconnectDelaysMs = longArrayOf(1500L, 3000L, 5000L, 8000L, 10000L, 10000L)
     private val autoReconnectTask = Runnable {
-        if (!autoReconnectEnabled || manualDisconnect || isReady) return@Runnable
-        val addr = reconnectTargetAddr
-        if (addr.isBlank()) return@Runnable
-        val adp = adapter ?: return@Runnable
-        if (!adp.isEnabled) {
-            updateState("蓝牙未开启，暂停自动重连", false, 23)
-            return@Runnable
+        if (state.phase == ConnectionPhase.RETRY_WAIT && autoReconnect) {
+            state.target?.let { connectInternal(it, retry = true) }
         }
-        val dev = runCatching { adp.getRemoteDevice(addr) }.getOrNull() ?: return@Runnable
-        connectInternal(dev, reconnectTargetName.ifEmpty { "Osmo Mobile" }, isAutoRetry = true)
     }
+    private val connectTimeout = Runnable { fail("连接超时，请确认云台已开启且未被其他应用占用", retry = true) }
+    private val verifyTimeout = Runnable { fail("未收到有效的云台姿态，请检查连接或固件兼容性", retry = verifiedSession) }
 
     // Real hardware calibration state machine (driven by 0x04/0x08 ACK + 0x04/0x05 flags & attitude settling)
-    @Volatile private var calibActive = false
+    private var calibActive = false
     private var calibAckReceived = false
     private var calibSawFwFlag = false
     private var calibSawMotion = false
@@ -140,26 +160,41 @@ class GimbalBleClient private constructor(private val ctx: Context) {
 
     private val keepaliveTask = object : Runnable {
         override fun run() {
-            if (!isReady) return
-            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0x00, 0x00, byteArrayOf(0x02, 0x00))
-            // Poll SpinShot param (0x22) at 2 Hz while in mode 1 so FPV <-> SpinShot updates instantaneously
-            if (workMode == 1) {
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22))
+            if (!canTransmit()) return
+            if (isReady) {
+                val age = nanoTime() - attitudeNs
+                if (BuildConfig.DEBUG && (keepaliveTick % 10 == 0 || age >= ATTITUDE_HOLD_NS)) {
+                    Log.d(TAG, "Health sent=$heartbeatsSent maxGapMs=$maxHeartbeatGapMs " +
+                        "poses=$attitudesReceived maxPoseGapMs=$maxAttitudeGapMs poseAgeMs=${age / 1_000_000} " +
+                        "yaw=$yaw pitch=$pitch roll=$roll mode=$workMode " +
+                        "battery=$batteryPercent mv=$batteryVoltageMv temp=$batteryTempC")
+                    maxHeartbeatGapMs = 0
+                    maxAttitudeGapMs = 0
+                }
+                if (age >= ATTITUDE_HOLD_NS) {
+                    updateTrackingAvailability()
+                    if (!isReady) return
+                    if (age >= ATTITUDE_TIMEOUT_NS && !calibActive && !motorSleepRequested && rotation == null) {
+                        return fail("云台连接已断开", retry = true)
+                    }
+                }
             }
-            keepaliveTick++
-            if (keepaliveTick % 2 == 0) {
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0, 0, byteArrayOf(2, 0))
+            if (isReady && workMode == 1) requestGimbal(0x10, byteArrayOf(0x22))
+            if (keepaliveTick++ % 2 == 0) {
                 val camInfo = BleDuml.buildCameraInfoPayload(41, 73, 1.0f, 4)
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0xEE, 0x02, camInfo)
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x50, byteArrayOf(0x01, 0x04, 0x05))
+                sendFrame(BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_PUSH, 0xEE, 2, camInfo)
+                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_PUSH, 0xEE, 2, camInfo)
+                sendFrame(BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ, 4, 0x50, byteArrayOf(1, 4, 5))
             }
-            ioHandler.postDelayed(this, 500)
+            if (canTransmit()) ioHandler.postDelayed(this, 500)
         }
     }
 
     fun addListener(l: Listener) {
-        if (!listeners.contains(l)) listeners.add(l)
-        l.onStateChanged(currentState, isReady, currentMtu)
+        listeners.addIfAbsent(l)
+        l.onScanChanged(latestScan)
+        l.onStateChanged(state)
         if (hasAttitude) l.onAttitude(yaw, pitch, roll, workMode)
         if (batteryPercent >= 0) l.onBattery(batteryPercent, batteryVoltageMv, batteryTempC)
         if (isReady) {
@@ -168,155 +203,263 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 joystickInvertH, joystickInvertV, spinShotEnabled, pitchLocked, firmwareVersion
             )
         }
+        ioHandler.post {
+            if (calibActive && l in listeners) l.onCalibrationUpdate(true, calibLastProg, "云台校准中…", false, false)
+        }
     }
 
     fun removeListener(l: Listener) {
         listeners.remove(l)
     }
 
+    private fun knownTargets(): Map<String, GimbalTarget> = known.all.mapValues { (address, value) ->
+        val fields = value.toString().split('|', limit = 2)
+        val model = GimbalModel.entries.firstOrNull { it.name == fields.first() } ?: GimbalModel.UNKNOWN
+        GimbalTarget(address, model, fields.getOrElse(1) { "" })
+    }
+
+    fun lastTarget(): GimbalTarget? {
+        val address = prefs.getString("last_dev_addr", "").orEmpty()
+        if (address.isEmpty()) return null
+        return knownTargets()[address] ?: GimbalDeviceMatcher.identify(address, prefs.getString("last_dev_name", "").orEmpty())
+            ?: GimbalTarget(address, GimbalModel.UNKNOWN)
+    }
+
     fun setAutoReconnect(enabled: Boolean) {
-        autoReconnectEnabled = enabled
-        if (!enabled) {
-            ioHandler.removeCallbacks(autoReconnectTask)
-            reconnectAttempt = 0
+        ioHandler.post {
+            autoReconnect = enabled
+            if (!enabled && (state.phase == ConnectionPhase.RETRY_WAIT || automaticAttempt)) disconnectInternal()
         }
     }
 
-    fun startScan() {
-        val adp = adapter ?: return
-        if (!adp.isEnabled) return
-        ioHandler.removeCallbacks(autoReconnectTask)
-        stopScan()
-        seenDevices.clear()
-        scanner = adp.bluetoothLeScanner ?: return
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-        scanning = true
-        scanner?.startScan(null, settings, scanCallback)
-        ioHandler.postDelayed({ stopScan() }, 12_000)
+    internal fun setInBackground(background: Boolean) {
+        ioHandler.post {
+            inBackground = background
+            // Hand off an already scheduled retry before a screen-off freeze can delay it.
+            if (background && verifiedSession && autoReconnect && state.phase == ConnectionPhase.RETRY_WAIT) {
+                state.target?.let { connectInternal(it, retry = true) }
+            } else if (!background && autoReconnect && (waitingForPeripheral || state.phase == ConnectionPhase.RETRY_WAIT)) {
+                // Returning to foreground: promote passive background wait / backoff timer to immediate active connect
+                reconnectAttempt = 0
+                state.target?.let { connectInternal(it, retry = true) }
+            }
+        }
+    }
+
+    // Service restoration must never start a scan or move a motor.
+    internal fun restoreConnection(complete: () -> Unit) {
+        ioHandler.post {
+            if (!startupAttempted && state.phase == ConnectionPhase.DISCONNECTED && autoReconnect &&
+                prefs.getBoolean("auto_reconnect", true)) {
+                val last = lastTarget()
+                if (last != null && last.address in knownTargets()) {
+                    startupAttempted = true
+                    verifiedSession = true
+                    connectInternal(last, retry = true)
+                }
+            }
+            complete()
+        }
+    }
+
+    fun startScan(query: String = "", automatic: Boolean = false) {
+        ioHandler.post {
+            if (automatic && inBackground) return@post
+            val last = lastTarget()
+            if (automatic && !startupAttempted && runCatching { adapter?.isEnabled }.getOrNull() == true) {
+                startupAttempted = true
+                if (autoReconnect && last != null && state.phase == ConnectionPhase.DISCONNECTED) {
+                    connectInternal(last, retry = true)
+                }
+            }
+            if (automatic && (isReady || state.busy || latestScan.state == ScanState.SEARCHING)) return@post
+            scanner.start(GimbalDiscovery(last?.address.orEmpty(), knownTargets(), query.trim()))
+        }
     }
 
     fun stopScan() {
-        if (scanning) {
-            runCatching { scanner?.stopScan(scanCallback) }
-        }
-        scanning = false
+        ioHandler.post { scanner.stop() }
     }
 
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val dev = result.device ?: return
-            val addr = dev.address
-            var name = dev.name ?: ""
-            var hasFff0 = false
-            result.scanRecord?.let { rec ->
-                if (name.isEmpty() && rec.deviceName != null) name = rec.deviceName!!
-                if (rec.serviceUuids?.any { it.uuid == UUID_SERVICE_MAIN } == true) hasFff0 = true
-            }
-            if (!seenDevices.containsKey(addr)) {
-                seenDevices[addr] = dev
-                if (hasFff0 || name.isNotEmpty()) {
-                    val disp = name.ifEmpty { "(无名)" }
-                    listeners.forEach { it.onScanDevice(dev, disp, result.rssi, hasFff0) }
-                }
+    fun onBluetoothOff() {
+        ioHandler.post {
+            scanner.bluetoothOff()
+            if (state.phase != ConnectionPhase.DISCONNECTED) {
+                startupAttempted = false
+                fail("蓝牙已关闭")
             }
         }
     }
 
-    fun connect(device: BluetoothDevice, fallbackName: String? = null) {
-        manualDisconnect = false
-        reconnectAttempt = 0
-        ioHandler.removeCallbacks(autoReconnectTask)
-        connectInternal(device, fallbackName, isAutoRetry = false)
-    }
-
-    private fun connectInternal(device: BluetoothDevice, fallbackName: String?, isAutoRetry: Boolean) {
-        stopScan()
-        closeGattSilent()
-        rxLen = 0
-        txQueue.clear()
-        latestVotFrame.set(null)
-        txInFlight.set(false)
-        deviceName = device.name?.takeIf { it.isNotBlank() } ?: fallbackName ?: "Osmo Mobile"
-        deviceAddress = device.address
-        reconnectTargetAddr = deviceAddress
-        reconnectTargetName = deviceName
-        val label = if (isAutoRetry) {
-            "正在自动重连 $deviceName ($reconnectAttempt/${reconnectDelaysMs.size})"
-        } else {
-            "正在连接 $deviceName"
-        }
-        updateState(label, false, 23)
-        gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            device.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        } else {
-            device.connectGatt(ctx, false, gattCallback)
-        }
-    }
-
-    fun connectByAddress(address: String, fallbackName: String? = null): Boolean {
-        val adp = adapter ?: return false
-        if (!adp.isEnabled || address.isBlank()) return false
-        val dev = runCatching { adp.getRemoteDevice(address) }.getOrNull() ?: return false
-        connect(dev, fallbackName)
-        return true
-    }
-
-    private fun closeGattSilent() {
-        isReady = false
-        ioHandler.removeCallbacks(keepaliveTask)
-        ioHandler.removeCallbacks(txWatchdog)
-        txQueue.clear()
-        latestVotFrame.set(null)
-        txInFlight.set(false)
-        val oldGatt = gatt
-        gatt = null
-        charWrite = null
-        charNotify = null
-        charSvcChg = null
-        runCatching {
-            oldGatt?.disconnect()
-            oldGatt?.close()
+    fun connect(target: GimbalTarget) {
+        ioHandler.post {
+            if (state.busy && target == state.target) return@post
+            scanner.stop()
+            startupAttempted = true
+            reconnectAttempt = 0
+            verifiedSession = false
+            connectInternal(target, retry = false)
         }
     }
 
     fun disconnect() {
-        manualDisconnect = true
-        reconnectAttempt = 0
-        ioHandler.removeCallbacks(autoReconnectTask)
-        closeGattSilent()
-        updateState("未连接", false, 23)
+        ioHandler.post { disconnectInternal() }
     }
 
-    private fun cleanupGattOnDrop(g: BluetoothGatt, reason: String) {
-        ioHandler.removeCallbacks(keepaliveTask)
-        ioHandler.removeCallbacks(txWatchdog)
-        txQueue.clear()
-        latestVotFrame.set(null)
-        txInFlight.set(false)
-        if (gatt === g) {
-            gatt = null
-            charWrite = null
-            charNotify = null
-            charSvcChg = null
+    private fun disconnectInternal() {
+        reconnectAttempt = 0
+        verifiedSession = false
+        closeGatt()
+        update(ConnectionState())
+    }
+
+    private fun update(next: ConnectionState) {
+        state = next
+        if (BuildConfig.DEBUG) Log.d(TAG, "${next.phase} ${next.target?.model} ${next.message} mtu=$currentMtu")
+        listeners.forEach { it.onStateChanged(next) }
+    }
+
+    private fun connectInternal(target: GimbalTarget, retry: Boolean) {
+        closeGatt()
+        automaticAttempt = retry
+        // Only keep waiting for a device that was actually verified in this session.
+        waitingForPeripheral = retry && verifiedSession &&
+            (inBackground || reconnectAttempt >= reconnectDelaysMs.size)
+        profile = GimbalProfile(target.model)
+        val verb = if (waitingForPeripheral) "等待云台上线" else if (retry) "正在重连" else "正在连接"
+        update(ConnectionState(ConnectionPhase.CONNECTING, "$verb ${target.label}", target))
+        try {
+            if (adapter?.isEnabled != true) return fail("请先开启蓝牙")
+            val device = scanner.deviceFor(target) ?: adapter.getRemoteDevice(target.address)
+            gatt = device.connectGatt(context, waitingForPeripheral, gattCallback, BluetoothDevice.TRANSPORT_LE,
+                BluetoothDevice.PHY_LE_1M_MASK, ioHandler)
+            if (gatt == null) return fail("无法建立云台连接", retry = verifiedSession)
+            if (!waitingForPeripheral) ioHandler.postDelayed(connectTimeout, 15_000)
+        } catch (_: SecurityException) {
+            fail("请允许蓝牙权限")
+        } catch (_: IllegalArgumentException) {
+            fail("设备记录已失效，请重新搜索")
         }
-        runCatching { g.close() }
+    }
+
+    private fun closeGatt() {
+        ioHandler.removeCallbacks(rotationTimeout)
+        if (rotation != null) listeners.forEach { it.onOrientationResult("云台已断开，未确认横竖切换") }
+        rotation = null
+        firmwareCalibrating = false
+        automaticAttempt = false
+        waitingForPeripheral = false
+        motorSleepRequested = false
+        rollPaused = false
+        lastHeartbeatNs = 0
+        heartbeatsSent = 0
+        maxHeartbeatGapMs = 0
+        attitudesReceived = 0
+        maxAttitudeGapMs = 0
+        ioHandler.removeCallbacks(autoReconnectTask)
+        ioHandler.removeCallbacks(connectTimeout)
+        ioHandler.removeCallbacks(verifyTimeout)
+        ioHandler.removeCallbacks(keepaliveTask)
+        ioHandler.removeCallbacks(initialSync)
+        ioHandler.removeCallbacks(txWatchdog)
+        ioHandler.removeCallbacks(trackingTimeout)
+        trackingDeadlineNs = null
+        pendingStop = null
+        ioHandler.removeCallbacks(calibrationTimeout)
+        txQueue.clear()
+        latestVotFrame = null
+        trackingSent = false
+        txInFlight = false
+        rejectedWrites = 0
+        decoder = BleDuml.Decoder()
+        hasAttitude = false
+        attitudeNs = 0L
+        batteryPercent = -1
+        batteryVoltageMv = 0
+        batteryTempC = 0f
+        firmwareVersion = ""
+        followSpeedLevel = 2
+        joystickSpeedLevel = 2
+        joystickDirMode = 1
+        joystickInvertH = false
+        joystickInvertV = false
+        spinShotEnabled = false
+        pitchLocked = false
+        prev0457Byte5 = 0
+        currentMtu = 23
+        refreshedCache = false
+        val old = gatt
+        gatt = null
+        charWrite = null
+        charNotify = null
+        runCatching { old?.disconnect() }
+        runCatching { old?.close() }
         if (calibActive) {
             calibActive = false
-            notifyCalibration(false, 0, "云台连接已断开，校准中断", finished = true, success = false)
+            notifyCalibration(false, 0, "云台连接已断开，校准中断", true, false)
         }
-        if (autoReconnectEnabled && !manualDisconnect && reconnectTargetAddr.isNotBlank() &&
-            reconnectAttempt < reconnectDelaysMs.size
-        ) {
-            val delayMs = reconnectDelaysMs[reconnectAttempt]
-            reconnectAttempt++
-            updateState("$reason，${delayMs / 1000}s 后自动重连 ($reconnectAttempt/${reconnectDelaysMs.size})", false, 23)
-            ioHandler.removeCallbacks(autoReconnectTask)
-            ioHandler.postDelayed(autoReconnectTask, delayMs)
+    }
+
+    private fun fail(reason: String, retry: Boolean = false) {
+        val target = state.target
+        if (BuildConfig.DEBUG && hasAttitude) Log.d(TAG, "Link ended: $reason roll=$roll battery=$batteryPercent " +
+            "poseAgeMs=${(nanoTime() - attitudeNs) / 1_000_000} sent=$heartbeatsSent")
+        val canRetry = retry && autoReconnect && target != null && target.address == lastTarget()?.address &&
+            (verifiedSession || reconnectAttempt < reconnectDelaysMs.size)
+        // The OS can freeze our process as soon as the live Bluetooth link goes away.
+        // Register autoConnect in this callback. If registration itself fails or a
+        // passive attempt is rejected, use the normal backoff instead of recursing.
+        if (canRetry && target != null && inBackground && verifiedSession && isReady) {
+            return connectInternal(target, retry = true)
+        }
+        closeGatt()
+        if (canRetry) {
+            val delay = if (reconnectAttempt < reconnectDelaysMs.size) reconnectDelaysMs[reconnectAttempt++] else 30_000L
+            update(ConnectionState(ConnectionPhase.RETRY_WAIT, "$reason，稍后自动重连", target))
+            ioHandler.postDelayed(autoReconnectTask, delay)
         } else {
-            updateState(reason, false, 23)
+            verifiedSession = false
+            reconnectAttempt = 0
+            update(ConnectionState(message = reason))
         }
+    }
+
+    private fun markReady() {
+        val target = state.target ?: return
+        scanner.stop()
+        ioHandler.removeCallbacks(connectTimeout)
+        ioHandler.removeCallbacks(verifyTimeout)
+        reconnectAttempt = 0
+        verifiedSession = true
+        automaticAttempt = false
+        known.edit().putString(target.address, "${target.model.name}|${target.code}").apply()
+        prefs.edit().putString("last_dev_addr", target.address).putString("last_dev_name", target.label).apply()
+        update(readyState(target))
+        ioHandler.postDelayed(initialSync, 350L)
+    }
+
+    private fun trackingBlocked(): String? {
+        if (motorSleepRequested) return "已请求电机休眠，追踪暂停"
+        rotation?.let { return "正在转为${it.to.label}拍，追踪暂停" }
+        if (!profile.canTrack(currentMtu)) return "当前连接仅支持基础控制，无法发送追踪框"
+        if (nanoTime() - attitudeNs >= ATTITUDE_HOLD_NS) return "未收到新姿态，已暂停跟随"
+        if (rollPaused) return "横滚偏离水平，已暂停跟随，请检查夹持"
+        return null
+    }
+
+    private fun readyState(target: GimbalTarget): ConnectionState {
+        val reason = trackingBlocked()
+        return ConnectionState(ConnectionPhase.READY, reason ?: "云台已连接", target, reason == null, rotation?.to)
+    }
+
+    private fun updateTrackingAvailability() {
+        if (!isReady) return
+        val reason = trackingBlocked()
+        if (state.canTrack == (reason == null) && (reason == null || state.message == reason)) return
+        val stop = reason != null && trackingDeadlineNs != null
+        if (stop) queueTrackingStop()
+        update(readyState(state.target ?: return))
+        if (stop) drainTxQueue()
     }
 
     private fun notifyCalibration(
@@ -325,131 +468,157 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         listeners.forEach { it.onCalibrationUpdate(active, progress, statusText, finished, success) }
     }
 
-    private fun updateState(st: String, rdy: Boolean, mtu: Int) {
-        currentState = st
-        isReady = rdy
-        currentMtu = mtu
-        listeners.forEach { it.onStateChanged(st, rdy, mtu) }
-    }
-
-    private fun refreshGattCache(g: BluetoothGatt) {
-        runCatching { g.javaClass.getMethod("refresh").invoke(g) }
-    }
-
+    // connectGatt delivers callbacks on ioHandler, the same queue as connect/disconnect and writes.
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (g !== gatt) {
-                runCatching { g.close() }
-                return
-            }
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                cleanupGattOnDrop(g, "连接异常($status)")
-                return
+            if (g !== gatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                if (BuildConfig.DEBUG) Log.d(TAG, "Disconnected status=$status")
+                return fail("云台连接已断开", retry = true)
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                updateState("已连接，协商MTU...", false, 23)
-                refreshGattCache(g)
-                runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
-                if (!g.requestMtu(517)) g.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                cleanupGattOnDrop(g, "已断开")
+                if (waitingForPeripheral) {
+                    waitingForPeripheral = false
+                    ioHandler.postDelayed(connectTimeout, 15_000)
+                }
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                if (!g.requestMtu(517) && !g.discoverServices()) fail("无法识别云台服务")
             }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             if (g !== gatt) return
-            updateState("MTU=$mtu 发现服务...", false, mtu)
-            g.discoverServices()
+            if (status == BluetoothGatt.GATT_SUCCESS) currentMtu = mtu
+            if (state.phase == ConnectionPhase.CONNECTING && charWrite == null) {
+                if (!g.discoverServices()) fail("无法识别云台服务")
+            } else if (isReady) {
+                updateTrackingAvailability()
+            }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            if (g !== gatt || status != BluetoothGatt.GATT_SUCCESS) return
-            val svc = g.getService(UUID_SERVICE_MAIN)
-            if (svc == null) {
-                updateState("非兼容云台设备(无FFF0)", false, currentMtu)
-                return
+            if (g !== gatt || charWrite != null) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return fail("云台服务发现失败")
+            if (BuildConfig.DEBUG) g.services.forEach { svc ->
+                Log.d(TAG, "Service ${svc.uuid}: " + svc.characteristics.joinToString { "${it.uuid}/${it.properties}" })
             }
-            charWrite = svc.getCharacteristic(UUID_CHAR_WRITE)
-            charNotify = svc.getCharacteristic(UUID_CHAR_NOTIFY)
-            if (charWrite == null || charNotify == null) {
-                updateState("缺少 FFF5/FFF4", false, currentMtu)
-                return
+            val service = g.getService(profile.service) ?: run {
+                if (!refreshedCache) {
+                    refreshedCache = true
+                    runCatching { g.javaClass.getMethod("refresh").invoke(g) }
+                    if (g.discoverServices()) return
+                }
+                return fail("未找到兼容的云台服务")
             }
-            charSvcChg = g.getService(UUID_SERVICE_GATT)?.getCharacteristic(UUID_CHAR_SVC_CHG)
-            if (charSvcChg?.getDescriptor(UUID_CCCD) != null) {
-                enablingSvcChg = true
-                enableNotify(g, charSvcChg!!)
-            } else {
-                enablingSvcChg = false
-                enableNotify(g, charNotify!!)
-            }
+            val write = service.getCharacteristic(profile.write)
+            val notify = service.getCharacteristic(profile.notify)
+            if (write == null || notify == null ||
+                write.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE == 0
+            ) return fail("此设备不支持当前云台控制协议")
+            charWrite = write
+            charNotify = notify
+            val changed = g.getService(UUID_SERVICE_GATT)?.getCharacteristic(UUID_CHAR_SVC_CHG)
+            if (changed == null || !subscribe(g, changed)) subscribeGimbal(g)
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            if (enablingSvcChg) {
-                enablingSvcChg = false
-                charNotify?.let { enableNotify(g, it) }
-                return
-            }
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                reconnectAttempt = 0
-                ioHandler.removeCallbacks(autoReconnectTask)
-                updateState("已连接就绪 (MTU=$currentMtu)", true, currentMtu)
-                keepaliveTick = 0
-                ioHandler.removeCallbacks(keepaliveTask)
-                ioHandler.postDelayed(keepaliveTask, 200)
-                requestInitialSync()
-            }
+            if (g !== gatt || descriptor.uuid != UUID_CCCD || state.phase != ConnectionPhase.CONNECTING) return
+            if (descriptor.characteristic.uuid == UUID_CHAR_SVC_CHG) return subscribeGimbal(g)
+            if (descriptor.characteristic !== charNotify) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return fail("云台状态订阅失败")
+            update(state.copy(phase = ConnectionPhase.VERIFYING, message = "正在验证云台通信"))
+            ioHandler.postDelayed(verifyTimeout, 5000)
+            keepaliveTick = 0
+            ioHandler.post(keepaliveTask)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt || characteristic !== charWrite) return
+            if (status != BluetoothGatt.GATT_SUCCESS) return fail("云台指令发送失败", retry = true)
             ioHandler.removeCallbacks(txWatchdog)
-            txInFlight.set(false)
+            txInFlight = false
             drainTxQueue()
         }
 
+        @Suppress("DEPRECATION")
         @Deprecated("Deprecated in API 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                ch.value?.let { onNotifyBytes(it) }
-            }
+            if (Build.VERSION.SDK_INT < 33) ch.value?.let { onCharacteristicChanged(g, ch, it) }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
-            onNotifyBytes(value)
+            if (g !== gatt || ch !== charNotify || !canTransmit()) return
+            decoder.accept(value, ::onFrame)
         }
     }
 
-    private fun enableNotify(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-        g.setCharacteristicNotification(ch, true)
-        val cccd = ch.getDescriptor(UUID_CCCD) ?: return
-        val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(cccd, value)
+    private fun subscribeGimbal(g: BluetoothGatt) {
+        if (charNotify?.let { subscribe(g, it) } != true) fail("无法订阅云台状态")
+    }
+
+    private fun subscribe(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean {
+        val descriptor = ch.getDescriptor(UUID_CCCD) ?: return false
+        val value = when {
+            ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else -> return false
+        }
+        if (!g.setCharacteristicNotification(ch, true)) return false
+        return if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
-            cccd.value = value
+            descriptor.value = value
             @Suppress("DEPRECATION")
-            g.writeDescriptor(cccd)
+            g.writeDescriptor(descriptor)
         }
     }
 
-    fun sendVotBox(valid: Boolean, cx: Float, cy: Float, w: Float, h: Float) {
-        if (!isReady || gatt == null || charWrite == null) return
-        val tsUs = System.currentTimeMillis() * 1000L
-        val pay = BleDuml.buildVotPayload(tsUs, 720, 1280, valid, cx, cy, w, h)
+    private fun control(action: () -> Unit) {
+        val session = state
+        if (!session.ready) return
+        ioHandler.post { if (session === state) action() }
+    }
+
+    fun sendVotBox(
+        valid: Boolean, cx: Float, cy: Float, w: Float, h: Float, sourceNs: Long = nanoTime()
+    ) = control {
+        if (!state.canTrack) return@control
         if (valid) {
-            // Latest-only conflated slot: guarantees zero queued stale tracking coordinates!
-            val seq = seqGen.getAndIncrement() and 0xFFFF
-            val raw = BleDuml.Frame(
-                BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, seq, BleDuml.CMD_REQ, 0x23, 0x09, pay
-            ).encode()
-            latestVotFrame.set(raw)
-            ioHandler.post { drainTxQueue() }
+            if (trackingBlocked() != null) {
+                updateTrackingAvailability()
+                return@control
+            }
+            val age = nanoTime() - sourceNs
+            if (age !in 0L until TRACKING_TIMEOUT_NS) return@control
+            if (trackingDeadlineNs == null) {
+                ioHandler.postDelayed(trackingTimeout, (TRACKING_TIMEOUT_NS - age + 999_999L) / 1_000_000L)
+            }
+            trackingDeadlineNs = sourceNs + TRACKING_TIMEOUT_NS
+            latestVotFrame = encodeTracking(true, cx, cy, w, h)
         } else {
-            // Stop/invalid signals clear any pending valid box and enqueue reliably
-            latestVotFrame.set(null)
-            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x23, 0x09, pay)
+            queueTrackingStop()
+        }
+        drainTxQueue()
+    }
+
+    private fun encodeTracking(valid: Boolean, cx: Float, cy: Float, w: Float, h: Float): ByteArray {
+        val pay = BleDuml.buildVotPayload(System.currentTimeMillis() * 1000L, 720, 1280, valid, cx, cy, w, h)
+        return BleDuml.Frame(BleDuml.ADDR_APP, profile.gimbalAddress, seq++ and 0xffff,
+            BleDuml.CMD_REQ, 0x23, profile.trackingCommand, pay).encode()
+    }
+
+    private fun queueTrackingStop() {
+        ioHandler.removeCallbacks(trackingTimeout)
+        trackingDeadlineNs = null
+        latestVotFrame = null
+        pendingStop = encodeTracking(false, .5f, .5f, .2f, .2f)
+    }
+
+    private val calibrationTimeout = Runnable {
+        if (calibActive) {
+            calibActive = false
+            notifyCalibration(false, 0, "云台校准超时，请检查云台状态", true, false)
         }
     }
 
@@ -457,123 +626,129 @@ class GimbalBleClient private constructor(private val ctx: Context) {
      * Recenter gimbal WITHOUT changing its current work mode:
      * 0x04/0x4C payload: byte[0] = current workMode (from 0x04/0x05), byte[1] = 0x01 (enable return center).
      */
-    fun sendReturnCenter() {
-        if (!isReady) return
+    fun sendReturnCenter() = control {
+        if (rotation != null) return@control
         sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ,
             0x04, 0x4C, byteArrayOf(workMode.toByte(), 0x01)
         )
     }
 
-    /**
-     * Read back real gimbal settings & firmware version right after BLE link becomes ready.
-     */
-    fun requestInitialSync() {
-        if (!isReady) return
-        ioHandler.postDelayed({
-            if (!isReady) return@postDelayed
-            // Firmware version (0x00/0x4F)
-            sendFrame(
-                BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_REQ,
-                0x00, 0x4F, byteArrayOf(0x04, 0x00, 0x00, 0x00, 0x00, -1, -1, -1, -1)
-            )
-            // Read follow speed (0x82), joystick speed (0x43), SpinShot (0x22)
-            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x82.toByte()))
-            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x43.toByte()))
-            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22.toByte()))
-            // Batch read joystick direction (0x01), vertical invert (0x02), horizontal invert (0x03)
-            sendFrame(
-                BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
-                0x04, 0x50, byteArrayOf(0x01, 0x01, 0x02, 0x03, 0x04, 0x05)
-            )
-        }, 350L)
+    // Mimo 10006373 GimbalVerticalShotEnabledOMSet uses 04/44 FE 03 (portrait)
+    // or FE 01 (landscape). This is separate from mode/recenter (04/4C).
+    fun switchOrientation() = control {
+        if (rotation != null) return@control
+        val current = ShotOrientation.fromRoll(roll)
+        val blocked = when {
+            profile.model == GimbalModel.UNKNOWN || profile.model == GimbalModel.OMSE -> "当前云台请双击物理切换键切换横竖拍"
+            calibActive || firmwareCalibrating -> "校准中，请稍后再切换"
+            motorSleepRequested -> "电机休眠中，无法切换"
+            !hasAttitude || nanoTime() - attitudeNs >= ATTITUDE_HOLD_NS -> "请等待云台回传新姿态"
+            current == null || rollPaused -> "请确认手机夹稳且云台已摆正"
+            else -> null
+        }
+        if (blocked != null) {
+            listeners.forEach { it.onOrientationResult(blocked) }
+            return@control
+        }
+        val change = Rotation(checkNotNull(current).opposite, nanoTime())
+        rotation = change
+        // Invalidate the old selection and give the stop frame priority over rotation.
+        updateTrackingAvailability()
+        if (rotation !== change) return@control
+        ioHandler.postDelayed(rotationTimeout, 5_000L)
+        requestGimbal(0x44, byteArrayOf(0xFE.toByte(), change.to.command))
     }
 
-    /**
-     * Switch gimbal work mode (100% verified from HCI bytes):
-     *   0 = 俯仰锁定 (workMode=2 + 04/50 id=0x04 -> 0)
-     *   1 = FPV     (workMode=1 + 04/0F 0x22 -> 0x00)
-     *   2 = 云台跟随 (workMode=2 + 04/50 id=0x04 -> 1)
-     *   3 = 旋转拍摄 (workMode=1 + 04/0F 0x22 -> 0x28)
-     */
-    fun setWorkMode(mode: Int) {
-        if (!isReady) return
-        when (mode) {
-            0 -> {
-                spinShotEnabled = false
-                pitchLocked = true
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x4C, byteArrayOf(0x02, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x50, byteArrayOf(0x00, 0x04, 0x01, 0x01))
-            }
-            1 -> {
-                spinShotEnabled = false
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x4C, byteArrayOf(0x01, 0x00))
-            }
-            3 -> {
-                spinShotEnabled = true
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x4C, byteArrayOf(0x01, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x28))
-            }
-            else -> {
-                spinShotEnabled = false
-                pitchLocked = false
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x0F, byteArrayOf(0x22, 0x01, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x4C, byteArrayOf(0x02, 0x00))
-                sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x50, byteArrayOf(0x00, 0x04, 0x01, 0x00))
+    private fun finishRotation(message: String) {
+        if (rotation == null) return
+        rotation = null
+        ioHandler.removeCallbacks(rotationTimeout)
+        txQueue.removeAll { it.isRotationCommand() }
+        updateTrackingAvailability()
+        listeners.forEach { it.onOrientationResult(message) }
+    }
+
+    private fun ByteArray.isRotationCommand() = this[9].toInt() == 4 && this[10].toInt() == 0x44
+
+    // An ACK confirms receipt only. Require two fresh, separated samples at the destination.
+    private fun observeRotation(now: Long) {
+        val change = rotation ?: return
+        if (change.sentSeq == null) return
+        if (ShotOrientation.fromRoll(roll) != change.to) {
+            change.settledNs = null
+            return
+        }
+        val first = change.settledNs
+        if (first == null) change.settledNs = now
+        else if (now - first >= 120_000_000L) finishRotation("已切换为${change.to.label}拍")
+    }
+
+    // All reads and writes run on the same GATT handler as verification and tracking.
+    private fun requestGimbal(id: Int, payload: ByteArray) {
+        sendFrame(BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ, 4, id, payload)
+    }
+
+    private val initialSync = Runnable {
+        if (!isReady) return@Runnable
+        // The 22-byte firmware query cannot fit in the default 20-byte ATT payload.
+        val firmwareQuery = byteArrayOf(4, 0, 0, 0, 0, -1, -1, -1, -1)
+        if (BleDuml.HEADER_LEN + firmwareQuery.size + 2 <= currentMtu - 3) {
+            sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_BLE_MOD, BleDuml.CMD_REQ, 0, 0x4F, firmwareQuery)
+        }
+        requestGimbal(0x10, byteArrayOf(0x82.toByte()))
+        requestGimbal(0x10, byteArrayOf(0x43))
+        requestGimbal(0x10, byteArrayOf(0x22))
+        requestGimbal(0x50, byteArrayOf(1, 1, 2, 3, 4, 5))
+    }
+
+    // The firmware distinguishes FPV from SpinShot by 0x22, and follow from
+    // pitch lock by 0x04. Preserve the device's required write order.
+    fun setWorkMode(mode: Int) = control {
+        if (rotation != null) return@control
+        spinShotEnabled = mode == 3
+        if (spinShotEnabled) {
+            requestGimbal(0x4C, byteArrayOf(1, 0))
+            requestGimbal(0x0F, byteArrayOf(0x22, 1, 0x28))
+        } else {
+            requestGimbal(0x0F, byteArrayOf(0x22, 1, 0))
+            if (mode == 1) {
+                requestGimbal(0x4C, byteArrayOf(1, 0))
+            } else {
+                pitchLocked = mode == 0
+                requestGimbal(0x4C, byteArrayOf(2, 0))
+                requestGimbal(0x50, byteArrayOf(0, 4, 1, if (pitchLocked) 1 else 0))
             }
         }
         notifyParamsSynced()
     }
 
-    /**
-     * Horizontal roll fine-tuning via 0x04/0x07 (verified in HCI log):
-     *   delta0p1Deg = -1 (0xFF 0x00) -> -0.1 deg left; +1 (0x01 0x00) -> +0.1 deg right.
-     */
-    fun fineTuneRoll(delta0p1Deg: Int) {
-        if (!isReady) return
-        val b = delta0p1Deg.coerceIn(-10, 10).toByte()
-        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x07, byteArrayOf(b, 0x00))
+    fun fineTuneRoll(delta0p1Deg: Int) = control {
+        if (rotation != null) return@control
+        requestGimbal(0x07, byteArrayOf(delta0p1Deg.coerceIn(-10, 10).toByte(), 0))
     }
 
-    /**
-     * Set joystick axis inversion via 0x04/0x50 (verified in HCI log):
-     *   id 0x03 = horizontal invert, id 0x02 = vertical invert.
-     */
-    fun setJoystickInvert(invertH: Boolean, invertV: Boolean) {
-        if (!isReady) return
+    fun setJoystickInvert(invertH: Boolean, invertV: Boolean) = control {
         joystickInvertH = invertH
         joystickInvertV = invertV
-        sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
-            0x04, 0x50, byteArrayOf(0x00, 0x03, 0x01, if (invertH) 0x01 else 0x00)
-        )
-        sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
-            0x04, 0x50, byteArrayOf(0x00, 0x02, 0x01, if (invertV) 0x01 else 0x00)
-        )
+        requestGimbal(0x50, byteArrayOf(0, 3, 1, if (invertH) 1 else 0))
+        requestGimbal(0x50, byteArrayOf(0, 2, 1, if (invertV) 1 else 0))
+        notifyParamsSynced()
     }
 
-    /**
-     * Set joystick control direction via 0x04/0x50 id=0x01 (verified in HCI log):
-     *   0 = 水平/竖直, 1 = 自由.
-     */
-    fun setJoystickControlDirection(mode: Int) {
-        if (!isReady) return
-        val m = mode.coerceIn(0, 1)
-        joystickDirMode = m
-        sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
-            0x04, 0x50, byteArrayOf(0x00, 0x01, 0x01, m.toByte())
-        )
+    fun setJoystickControlDirection(mode: Int) = control {
+        joystickDirMode = mode.coerceIn(0, 1)
+        requestGimbal(0x50, byteArrayOf(0, 1, 1, joystickDirMode.toByte()))
+        notifyParamsSynced()
     }
 
     /**
      * Trigger gimbal auto-calibration via 0x04/0x08 and track real hardware ACK + 0x04/0x05 telemetry.
      */
-    fun startAutoCalibration() {
-        if (!isReady) return
+    fun startAutoCalibration() = control {
+        if (calibActive || rotation != null) return@control
+        ioHandler.removeCallbacks(calibrationTimeout)
+        ioHandler.postDelayed(calibrationTimeout, 25_000)
         calibActive = true
         calibAckReceived = false
         calibSawFwFlag = false
@@ -584,7 +759,7 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         calibLastProg = 0
         notifyCalibration(true, 0, "正在等待云台响应校准指令...", finished = false, success = false)
         sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ,
             0x04, 0x08, ByteArray(0)
         )
     }
@@ -592,10 +767,12 @@ class GimbalBleClient private constructor(private val ctx: Context) {
     /**
      * Turn gimbal motors on/off (sleep/wake) via 0x04/0x0D.
      */
-    fun setMotorPower(enabled: Boolean) {
-        if (!isReady) return
+    fun setMotorPower(enabled: Boolean) = control {
+        motorSleepRequested = !enabled
+        if (!enabled) finishRotation("已请求休眠，横竖切换中断")
+        updateTrackingAvailability()
         sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ,
             0x04, 0x0D, byteArrayOf(if (enabled) 0x01 else 0x00)
         )
     }
@@ -604,11 +781,11 @@ class GimbalBleClient private constructor(private val ctx: Context) {
      * Set gimbal follow speed via 0x04/0x0F (param 0x82):
      *   0 = Slow (0x01), 1 = Medium (0x02), 2 = Fast (0x03)
      */
-    fun setFollowSpeed(levelIndex: Int) {
-        if (!isReady) return
-        val v = (levelIndex.coerceIn(0, 2) + 1).toByte()
+    fun setFollowSpeed(levelIndex: Int) = control {
+        followSpeedLevel = levelIndex.coerceIn(0, 2)
+        val v = (followSpeedLevel + 1).toByte()
         sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ,
             0x04, 0x0F, byteArrayOf(0x82.toByte(), 0x01, v)
         )
     }
@@ -617,208 +794,234 @@ class GimbalBleClient private constructor(private val ctx: Context) {
      * Set gimbal joystick speed via 0x04/0x0F (param 0x43):
      *   0 = Slow (0x54=84), 1 = Medium (0xA8=168), 2 = Fast (0xFC=252)
      */
-    fun setJoystickSpeed(levelIndex: Int) {
-        if (!isReady) return
-        val v = when (levelIndex.coerceIn(0, 2)) {
+    fun setJoystickSpeed(levelIndex: Int) = control {
+        joystickSpeedLevel = levelIndex.coerceIn(0, 2)
+        val v = when (joystickSpeedLevel) {
             0 -> 0x54.toByte()
             1 -> 0xA8.toByte()
             else -> 0xFC.toByte()
         }
         sendFrame(
-            BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ,
+            BleDuml.ADDR_APP, profile.gimbalAddress, BleDuml.CMD_REQ,
             0x04, 0x0F, byteArrayOf(0x43.toByte(), 0x01, v)
         )
     }
 
-    fun sendFrame(sender: Int, receiver: Int, cmdType: Int, cmdSet: Int, cmdId: Int, payload: ByteArray) {
-        if (!isReady || gatt == null || charWrite == null) return
-        val seq = seqGen.getAndIncrement() and 0xFFFF
-        val raw = BleDuml.Frame(sender, receiver, seq, cmdType, cmdSet, cmdId, payload).encode()
-        if (txQueue.size > 64) txQueue.poll()
-        txQueue.offer(raw)
-        ioHandler.post { drainTxQueue() }
+    private fun canTransmit() = isReady || state.phase == ConnectionPhase.VERIFYING
+
+    private fun sendFrame(sender: Int, receiver: Int, cmdType: Int, cmdSet: Int, cmdId: Int, payload: ByteArray) {
+        if (!canTransmit()) return
+        val raw = BleDuml.Frame(sender, receiver, seq++ and 0xffff, cmdType, cmdSet, cmdId, payload).encode()
+        if (txQueue.size >= 64) return fail("云台通信拥堵", retry = verifiedSession)
+        txQueue.addLast(raw)
+        drainTxQueue()
     }
 
     private fun drainTxQueue() {
         val g = gatt ?: return
         val ch = charWrite ?: return
-        if (!isReady) return
-        if (!txInFlight.compareAndSet(false, true)) return
-        // Control/stop frames take priority; otherwise pop the single latest VOT tracking box
-        val raw = txQueue.poll() ?: latestVotFrame.getAndSet(null)
-        if (raw == null) {
-            txInFlight.set(false)
-            return
+        if (!canTransmit() || txInFlight) return
+        // A delayed GATT callback can run before the timeout itself. Recheck before writing.
+        trackingDeadlineNs?.let { if (nanoTime() >= it || trackingBlocked() != null) queueTrackingStop() }
+        val stop = pendingStop
+        val tracking = stop == null && txQueue.isEmpty()
+        val raw = when {
+            stop != null -> stop.also { pendingStop = null }
+            tracking -> latestVotFrame?.also { latestVotFrame = null } ?: return
+            else -> txQueue.removeFirst()
         }
-        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(ch, raw, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
-                BluetoothGatt.GATT_SUCCESS
-        } else {
-            @Suppress("DEPRECATION")
-            ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-            @Suppress("DEPRECATION")
-            ch.value = raw
-            @Suppress("DEPRECATION")
-            g.writeCharacteristic(ch)
+        val turning = raw.isRotationCommand()
+        if (turning) {
+            val change = rotation
+            if (change == null || nanoTime() - change.startedNs >= 500_000_000L ||
+                nanoTime() - attitudeNs >= ATTITUDE_HOLD_NS || ShotOrientation.fromRoll(roll) != change.to.opposite) {
+                finishRotation("指令延迟或姿态变化，已取消横竖切换")
+                return drainTxQueue()
+            }
+        }
+        txInFlight = true
+        val ok = try {
+            writeWithoutResponse(g, ch, raw)
+        } catch (_: SecurityException) {
+            return fail("请允许蓝牙权限")
         }
         if (ok) {
-            ioHandler.postDelayed(txWatchdog, 50)
+            rejectedWrites = 0
+            if (turning) {
+                rotation?.sentSeq = (raw[6].toInt() and 0xff) or ((raw[7].toInt() and 0xff) shl 8)
+                if (BuildConfig.DEBUG) Log.d(TAG, "tx orientation=${rotation?.to} seq=${rotation?.sentSeq}")
+            }
+            if (BuildConfig.DEBUG && raw[9].toInt() == 0 && raw[10].toInt() == 0) {
+                val now = nanoTime()
+                if (heartbeatsSent++ > 0) maxHeartbeatGapMs = maxOf(maxHeartbeatGapMs, (now - lastHeartbeatNs) / 1_000_000)
+                lastHeartbeatNs = now
+            }
+            if (BuildConfig.DEBUG && raw[9].toInt() == 4) {
+                when (raw[10].toInt()) {
+                    0x0D -> Log.d(TAG, "tx motor enable=${raw[11]}")
+                    0x4C -> Log.d(TAG, "tx mode=${raw[11]} recenter=${raw[12]}")
+                    0x08 -> Log.d(TAG, "tx calibration")
+                }
+            }
+            if (BuildConfig.DEBUG && raw[9].toInt() == 0x23 && tracking != trackingSent) {
+                trackingSent = tracking
+                Log.d(TAG, "VOT active=$tracking bytes=${raw.size}")
+            }
         } else {
-            txInFlight.set(false)
-            ioHandler.postDelayed({ drainTxQueue() }, 10)
+            if (++rejectedWrites >= 3) return fail("云台指令发送失败", retry = verifiedSession)
+            // A rejected tracking write must still be replaceable by a newer box or a stop.
+            when {
+                stop != null -> pendingStop = raw
+                tracking -> latestVotFrame = raw
+                else -> txQueue.addFirst(raw)
+            }
+        }
+        ioHandler.postDelayed(txWatchdog, 50)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun writeWithoutResponse(g: BluetoothGatt, ch: BluetoothGattCharacteristic, raw: ByteArray): Boolean {
+        val type = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        if (Build.VERSION.SDK_INT >= 33) return g.writeCharacteristic(ch, raw, type) == BluetoothStatusCodes.SUCCESS
+        ch.writeType = type
+        ch.value = raw
+        return g.writeCharacteristic(ch)
+    }
+
+    private fun onFrame(frame: BleDuml.Frame) {
+        if (BuildConfig.DEBUG && (state.phase == ConnectionPhase.VERIFYING ||
+            frame.cmdSet == 4 && frame.cmdId != 5 && frame.cmdId != 0x50 && frame.cmdType and 0x80 != 0)) {
+            Log.d(TAG, "rx ${frame.sender}->${frame.receiver} ${frame.cmdSet}/${frame.cmdId} size=${frame.payload.size} first=${frame.payload.firstOrNull()}")
+        }
+        if (frame.receiver != BleDuml.ADDR_APP) return
+        // Only a valid attitude from the selected gimbal can open the control path.
+        // In particular, a renamed device under verification cannot trigger camera buttons.
+        if (frame.cmdSet != 4 || (frame.cmdId != 5 && frame.cmdId != 8)) {
+            if (isReady) onDeviceUpdate(frame)
+            return
+        }
+        if (frame.sender != profile.gimbalAddress) return
+        if (frame.cmdId == 8 && frame.cmdType and 0x80 != 0 && calibActive) {
+            val errCode = frame.payload.firstOrNull()?.toInt()?.and(0xff) ?: return
+            if (errCode == 0) {
+                calibAckReceived = true
+                calibLastProg = maxOf(calibLastProg, 8)
+                notifyCalibration(true, calibLastProg, "云台已接受指令，正在自动校准...", false, false)
+            } else {
+                calibActive = false
+                notifyCalibration(false, 0, "云台拒绝校准，请检查云台状态", true, false)
+            }
+        } else if (frame.cmdId == 5) {
+            val att = BleDuml.decodeAttitude0405(frame.payload) ?: return
+            yaw = att.yaw
+            pitch = att.pitch
+            roll = att.roll
+            val now = nanoTime()
+            if (BuildConfig.DEBUG && attitudesReceived++ > 0) {
+                maxAttitudeGapMs = maxOf(maxAttitudeGapMs, (now - attitudeNs) / 1_000_000)
+            }
+            attitudeNs = now
+            if (BuildConfig.DEBUG && (!hasAttitude || workMode != att.workMode)) {
+                Log.d(TAG, "Attitude yaw=$yaw pitch=$pitch roll=$roll mode=${att.workMode}")
+            }
+            val changedMode = hasAttitude && workMode != att.workMode
+            workMode = att.workMode
+            // Only horizon-level modes. Allow FPV and SpinShot to roll freely.
+            val angle = kotlin.math.abs(roll) % 90f
+            rollPaused = (workMode == 0 || workMode == 2) &&
+                minOf(angle, 90f - angle) > (if (rollPaused) 10f else 15f)
+            hasAttitude = true
+            // On OM SE, 0x04/0x05 byte[7] bit 4 can be set during normal operation (only trust during active calib)
+            firmwareCalibrating = (profile.model != GimbalModel.OMSE || calibActive) && att.isCalibrating
+            if (firmwareCalibrating) finishRotation("云台正在校准，横竖切换中断")
+            else observeRotation(now)
+            if (state.phase == ConnectionPhase.VERIFYING) markReady() else updateTrackingAvailability()
+            if (!isReady) return
+            if (workMode != 1 && spinShotEnabled) {
+                spinShotEnabled = false
+                notifyParamsSynced()
+            } else if (changedMode && workMode == 1) {
+                requestGimbal(0x10, byteArrayOf(0x22))
+            }
+            listeners.forEach { it.onAttitude(yaw, pitch, roll, workMode) }
+            if (calibActive) processCalibrationTelemetry(att)
         }
     }
 
-    private fun onNotifyBytes(chunk: ByteArray) {
-        ioHandler.post {
-            if (rxLen + chunk.size > rxBuf.size) rxLen = 0
-            System.arraycopy(chunk, 0, rxBuf, rxLen, chunk.size)
-            rxLen += chunk.size
-            parseRxBuffer()
-        }
-    }
-
-    private fun parseRxBuffer() {
-        var i = 0
-        while (i + 4 <= rxLen) {
-            if ((rxBuf[i].toInt() and 0xFF) != BleDuml.MAGIC) { i++; continue }
-            val ln = rxBuf[i + 1].toInt() and 0xFF
-            if (ln < BleDuml.HEADER_LEN + 2) { i++; continue }
-            if (BleDuml.crc8(rxBuf, i, 3) != (rxBuf[i + 3].toInt() and 0xFF)) { i++; continue }
-            if (i + ln > rxLen) break
-            val c16 = (rxBuf[i + ln - 2].toInt() and 0xFF) or ((rxBuf[i + ln - 1].toInt() and 0xFF) shl 8)
-            if (BleDuml.crc16(rxBuf, i, ln - 2) != c16) { i++; continue }
-
-            val cmdType = rxBuf[i + 8].toInt() and 0xFF
-            val cmdSet = rxBuf[i + 9].toInt() and 0xFF
-            val cmdId = rxBuf[i + 10].toInt() and 0xFF
-            val payStart = i + BleDuml.HEADER_LEN
-            val payLen = ln - BleDuml.HEADER_LEN - 2
-            if (cmdSet == 0x04 && cmdId == 0x08 && (cmdType and 0x80) != 0 && calibActive) {
-                val errCode = if (payLen > 0) (rxBuf[payStart].toInt() and 0xFF) else 0
-                if (errCode == 0) {
-                    calibAckReceived = true
-                    calibLastProg = maxOf(calibLastProg, 8)
-                    notifyCalibration(true, calibLastProg, "云台已接受指令，正在自动校准...", finished = false, success = false)
-                } else {
-                    calibActive = false
-                    notifyCalibration(
-                        false, 0,
-                        "云台拒绝校准 (错误码 0x${errCode.toString(16).uppercase()})",
-                        finished = true, success = false
-                    )
-                }
-            } else if (cmdSet == 0x02 && cmdId == 0x7C && payLen >= 1) {
-                // Physical shoot button single-press (0x01 = shutter/record)
-                val b0 = rxBuf[payStart].toInt() and 0xFF
-                if (b0 == 0x01) {
-                    listeners.forEach { it.onHardwareButton(0x01) }
-                }
-            } else if (cmdSet == 0x04 && cmdId == 0x57 && payLen >= 6) {
-                // Verified from live capture: 04/57 byte[5] bit 5 (0x20) = Switch button single-press
-                val b5 = rxBuf[payStart + 5].toInt() and 0xFF
-                if ((b5 and 0x20) != 0 && (prev0457Byte5 and 0x20) == 0) {
-                    listeners.forEach { it.onHardwareButton(0x10) }
-                }
-                prev0457Byte5 = b5
-            } else if (cmdSet == 0x05 && cmdId == 0x06 && payLen >= 34) {
-                // Battery telemetry (verified in HCI log): byte[0]=percent, u16[16..17]=mV, u16[32..33]=0.1K
-                val pct = rxBuf[payStart].toInt() and 0xFF
-                val mv = (rxBuf[payStart + 16].toInt() and 0xFF) or ((rxBuf[payStart + 17].toInt() and 0xFF) shl 8)
-                val tempK10 = (rxBuf[payStart + 32].toInt() and 0xFF) or ((rxBuf[payStart + 33].toInt() and 0xFF) shl 8)
-                if (pct in 0..100) {
-                    batteryPercent = pct
-                    batteryVoltageMv = mv
-                    batteryTempC = if (tempK10 in 2200..3800) (tempK10 / 10f - 273.15f) else batteryTempC
-                    listeners.forEach { it.onBattery(batteryPercent, batteryVoltageMv, batteryTempC) }
-                }
-            } else if (cmdSet == 0x00 && cmdId == 0x4F && (cmdType and 0x80) != 0 && payLen >= 13) {
-                // Gimbal firmware version ASCII (offset 9..)
-                val rawVer = String(rxBuf, payStart + 9, payLen - 9, Charsets.US_ASCII)
-                    .trim { it <= ' ' || it == '\u0000' }
-                if (rawVer.length >= 5 && rawVer.all { it.isDigit() || it == '.' }) {
-                    firmwareVersion = rawVer
+    private fun onDeviceUpdate(frame: BleDuml.Frame) {
+        val p = frame.payload
+        fun u(i: Int) = p[i].toInt() and 0xff
+        val response = frame.cmdType and BleDuml.CMD_RSP != 0
+        when (frame.cmdSet) {
+            0x00 -> if (frame.cmdId == 0x4F && response && p.size >= 14) {
+                val version = String(p, 9, p.size - 9, Charsets.US_ASCII).trim { it <= ' ' }
+                if (version.length >= 5 && version.all { it.isDigit() || it == '.' }) {
+                    firmwareVersion = version
                     notifyParamsSynced()
                 }
-            } else if (cmdSet == 0x04 && cmdId == 0x10 && (cmdType and 0x80) != 0 && payLen >= 4 && rxBuf[payStart].toInt() == 0) {
-                val pid = rxBuf[payStart + 1].toInt() and 0xFF
-                val v = rxBuf[payStart + 3].toInt() and 0xFF
-                var changed = false
-                when (pid) {
-                    0x82 -> if (v in 1..3) { followSpeedLevel = v - 1; changed = true }
-                    0x43 -> {
-                        joystickSpeedLevel = when {
-                            v <= 0x6E -> 0
-                            v <= 0xD2 -> 1
+            }
+            0x02 -> if (frame.cmdId == 0x7C && p.firstOrNull() == 1.toByte()) {
+                listeners.forEach { it.onHardwareButton(0x01) }
+            }
+            0x05 -> if (frame.cmdId == 0x06 && p.size >= 34 && u(0) <= 100) {
+                batteryPercent = u(0)
+                batteryVoltageMv = u(16) or (u(17) shl 8)
+                val kelvinTenths = u(32) or (u(33) shl 8)
+                if (kelvinTenths in 2200..3800) batteryTempC = kelvinTenths / 10f - 273.15f
+                listeners.forEach { it.onBattery(batteryPercent, batteryVoltageMv, batteryTempC) }
+            }
+            0x04 -> if (frame.sender == profile.gimbalAddress) when (frame.cmdId) {
+                0x44 -> if (response && frame.seq == rotation?.sentSeq && p.isNotEmpty() && u(0) != 0) {
+                    finishRotation("云台拒绝横竖切换（错误码 ${u(0)}）")
+                }
+                0x57 -> if (p.size >= 6) {
+                    val flags = u(5)
+                    if (flags and 0x20 != 0 && prev0457Byte5 and 0x20 == 0) {
+                        listeners.forEach { it.onHardwareButton(0x10) }
+                    }
+                    prev0457Byte5 = flags
+                }
+                0x10 -> if (response && p.size >= 4 && u(0) == 0) {
+                    val value = u(3)
+                    when (u(1)) {
+                        0x82 -> if (value in 1..3) followSpeedLevel = value - 1 else return
+                        0x43 -> joystickSpeedLevel = when {
+                            value <= 0x6E -> 0
+                            value <= 0xD2 -> 1
                             else -> 2
                         }
-                        changed = true
-                    }
-                    0x22 -> {
-                        val isSpin = (workMode == 1 && v == 0x28)
-                        if (spinShotEnabled != isSpin) {
-                            spinShotEnabled = isSpin
-                            changed = true
+                        0x22 -> {
+                            val enabled = workMode == 1 && value == 0x28
+                            if (spinShotEnabled == enabled) return
+                            spinShotEnabled = enabled
                         }
+                        else -> return
                     }
+                    notifyParamsSynced()
                 }
-                if (changed) notifyParamsSynced()
-            } else if (cmdSet == 0x04 && cmdId == 0x50 && payLen >= 5 &&
-                rxBuf[payStart].toInt() == 0 && rxBuf[payStart + 1].toInt() == 1
-            ) {
-                // RX 04/50 format: [err=0x00, op=0x01, (id, len, val)...] — TLVs start at offset +2!
-                var p = payStart + 2
-                val pEnd = payStart + payLen
-                var changed = false
-                while (p + 2 < pEnd) {
-                    val id = rxBuf[p].toInt() and 0xFF
-                    val tLen = rxBuf[p + 1].toInt() and 0xFF
-                    if (tLen <= 0 || p + 2 + tLen > pEnd) break
-                    val v = rxBuf[p + 2].toInt() and 0xFF
-                    when (id) {
-                        0x01 -> { joystickDirMode = v.coerceIn(0, 1); changed = true }
-                        0x02 -> { joystickInvertV = (v != 0); changed = true }
-                        0x03 -> { joystickInvertH = (v != 0); changed = true }
-                        0x04 -> {
-                            // id=0x04 (IsPitchLocked): 1 = 俯仰锁定, 0 = 云台跟随
-                            val pl = (v != 0)
-                            if (pitchLocked != pl) {
-                                pitchLocked = pl
+                0x50 -> if (p.size >= 5 && u(0) == 0 && u(1) == 1) {
+                    // Read response [error, operation, (id, length, value...)...].
+                    var offset = 2
+                    var changed = false
+                    while (offset + 2 < p.size) {
+                        val length = u(offset + 1)
+                        if (length == 0 || offset + 2 + length > p.size) break
+                        val value = u(offset + 2)
+                        when (u(offset)) {
+                            1 -> joystickDirMode = value.coerceIn(0, 1)
+                            2 -> joystickInvertV = value != 0
+                            3 -> joystickInvertH = value != 0
+                            4 -> if (pitchLocked != (value != 0)) {
+                                pitchLocked = value != 0
                                 changed = true
                             }
                         }
+                        if (u(offset) in 1..3) changed = true
+                        offset += 2 + length
                     }
-                    p += 2 + tLen
-                }
-                if (changed) notifyParamsSynced()
-            } else if (cmdSet == 0x04 && cmdId == 0x05) {
-                val payload = rxBuf.copyOfRange(payStart, payStart + payLen)
-                BleDuml.decodeAttitude0405(payload)?.let { att ->
-                    yaw = att.yaw
-                    pitch = att.pitch
-                    roll = att.roll
-                    val modeChanged = (workMode != att.workMode)
-                    workMode = att.workMode
-                    if (workMode != 1 && spinShotEnabled) {
-                        spinShotEnabled = false
-                        notifyParamsSynced()
-                    } else if (modeChanged && workMode == 1) {
-                        // Entering mode 1 via physical M-button: immediately check if SpinShot (0x22) is active
-                        sendFrame(BleDuml.ADDR_APP, BleDuml.ADDR_GIMBAL, BleDuml.CMD_REQ, 0x04, 0x10, byteArrayOf(0x22))
-                    }
-                    hasAttitude = true
-                    listeners.forEach { it.onAttitude(yaw, pitch, roll, workMode) }
-                    if (calibActive) {
-                        processCalibrationTelemetry(att)
-                    }
+                    if (changed) notifyParamsSynced()
                 }
             }
-            i += ln
-        }
-        if (i > 0) {
-            val rem = rxLen - i
-            if (rem > 0) System.arraycopy(rxBuf, i, rxBuf, 0, rem)
-            rxLen = rem
         }
     }
 
@@ -858,8 +1061,8 @@ class GimbalBleClient private constructor(private val ctx: Context) {
             calibActive = false
             notifyCalibration(
                 false, 100,
-                if (att.calibSuccess) "云台自动校准完成" else "云台自动校准已结束",
-                finished = true, success = true
+                if (att.calibSuccess) "云台自动校准完成" else "云台未确认校准成功",
+                finished = true, success = att.calibSuccess
             )
             return
         }
@@ -868,14 +1071,14 @@ class GimbalBleClient private constructor(private val ctx: Context) {
         if (delta > 1.2f) {
             calibSawMotion = true
             calibStillSinceMs = 0L
-            val est = (15 + (elapsed / 160L).toInt()).coerceIn(calibLastProg, 86)
+            val est = (15 + (elapsed / 160L).toInt()).coerceAtMost(86).coerceAtLeast(calibLastProg)
             calibLastProg = est
             notifyCalibration(true, calibLastProg, "云台正在自动扫轴校准...", finished = false, success = false)
         } else if (calibSawMotion && elapsed >= 3500L) {
             if (delta < 0.35f) {
                 if (calibStillSinceMs == 0L) calibStillSinceMs = now
                 val stillMs = now - calibStillSinceMs
-                val est = (86 + (stillMs * 14 / 1800).toInt()).coerceIn(calibLastProg, 99)
+                val est = (86 + (stillMs * 14 / 1800).toInt()).coerceAtMost(99).coerceAtLeast(calibLastProg)
                 calibLastProg = est
                 if (stillMs >= 1800L) {
                     calibActive = false
@@ -887,7 +1090,7 @@ class GimbalBleClient private constructor(private val ctx: Context) {
                 calibStillSinceMs = 0L
             }
         } else if (calibAckReceived) {
-            val est = (10 + (elapsed / 220L).toInt()).coerceIn(calibLastProg, 80)
+            val est = (10 + (elapsed / 220L).toInt()).coerceAtMost(80).coerceAtLeast(calibLastProg)
             calibLastProg = est
             notifyCalibration(true, calibLastProg, "云台校准进行中...", finished = false, success = false)
         }

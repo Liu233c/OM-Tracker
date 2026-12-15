@@ -11,15 +11,18 @@ find_library(LOG_LIB log)
 add_library(ompreproc SHARED
     preproc_neon.cpp
     ncnn_vulkan.cpp
+    mimo_bridge.cpp
 )
 
 target_compile_features(ompreproc PRIVATE cxx_std_17)
 target_compile_options(ompreproc PRIVATE -O3 -fvisibility=hidden -ffast-math)
+set_source_files_properties(mimo_bridge.cpp PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 # Enforce 16 KB ELF LOAD alignment for Android 15/16/17 compatibility
 target_link_options(ompreproc PRIVATE "-Wl,-z,max-page-size=16384")
 
 target_link_libraries(ompreproc PRIVATE
     ncnn
+    dl
     ${VULKAN_LIB}
     ${ANDROID_LIB}
     ${LOG_LIB}

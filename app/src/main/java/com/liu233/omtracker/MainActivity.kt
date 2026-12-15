@@ -3,7 +3,9 @@ package com.liu233.omtracker
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
-import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +13,7 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.widget.Toast
@@ -19,6 +22,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -36,7 +43,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -48,7 +54,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,16 +80,27 @@ import java.util.Locale
 @SuppressLint("MissingPermission")
 class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
 
-    data class ScannedItem(val device: BluetoothDevice, val name: String, val rssi: Int, val hasFff0: Boolean)
-
     private lateinit var ble: GimbalBleClient
 
     private var currentTab by mutableIntStateOf(0) // 0=主页, 1=云台, 2=追踪, 3=设置
-    private var bleStateText by mutableStateOf("未连接")
-    private var bleReady by mutableStateOf(false)
-    private var bleMtu by mutableIntStateOf(23)
-    private var bleDeviceName by mutableStateOf("未连接")
-    private var bleDeviceAddr by mutableStateOf("--")
+    private var connection by mutableStateOf(ConnectionState())
+    private val bleReady get() = connection.ready
+    private val bleStateText get() = connection.message
+    private val bleDeviceName get() = connection.target?.label.orEmpty()
+    private var scan by mutableStateOf(ScanSnapshot())
+    private var foreground by mutableStateOf(false)
+    private var showNearby by mutableStateOf(false)
+    private var lastDevice by mutableStateOf<GimbalTarget?>(null)
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_OFF) {
+                ble.onBluetoothOff()
+            } else if (state == BluetoothAdapter.STATE_ON && currentTab == 0 && hasBleScanPermissions()) {
+                ble.startScan(automatic = true)
+            }
+        }
+    }
     private var yawVal by mutableFloatStateOf(0f)
     private var pitchVal by mutableFloatStateOf(0f)
     private var rollVal by mutableFloatStateOf(-90f)
@@ -101,7 +119,31 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var usageGranted by mutableStateOf(false)
     private var blePermGranted by mutableStateOf(false)
     private var accessibilityGranted by mutableStateOf(false)
-    private var selectedModelIndex by mutableIntStateOf(2) // 0=YOLO11+FEAR, 1=FEAR-XS, 2=YOLO11+Vit (default), 3=VitTrack, 4=NanoTrack v3
+    private var selectedModelIndex by mutableIntStateOf(2)
+    private val modelTypes = listOf("fear_yolo", "fear", "person", "vit", "nano", "mimo")
+    private var mimoReady by mutableStateOf(false)
+    private var importingMimo by mutableStateOf(false)
+    private val selectMimo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || importingMimo) return@registerForActivityResult
+        importingMimo = true
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    requireNotNull(contentResolver.openInputStream(uri)) { "无法读取安装包" }.use {
+                        MimoBundle.install(noBackupFilesDir, it)
+                    }
+                }
+            }
+            importingMimo = false
+            result.onSuccess {
+                mimoReady = true
+                selectedModelIndex = modelTypes.indexOf("mimo")
+                savePrefs()
+            }.onFailure {
+                Toast.makeText(this@MainActivity, it.message ?: "模型导入失败", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     private var scenePresetIndex by mutableIntStateOf(2)   // 0=柔和稳拍, 1=日常人像, 2=运动敏捷, 3=精细小目标
     private var followSpeedIndex by mutableIntStateOf(2)   // 0=慢, 1=中, 2=快
     private var joystickSpeedIndex by mutableIntStateOf(2) // 0=慢, 1=中, 2=快
@@ -112,24 +154,14 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private var recordEcoMode by mutableStateOf(false)
     private var adaptiveFps by mutableStateOf(false)
     private var autoReconnect by mutableStateOf(true)
-    private var lastDeviceAddr by mutableStateOf("")
-    private var lastDeviceName by mutableStateOf("")
-    private var showScanDialog by mutableStateOf(false)
     private var isCalibrating by mutableStateOf(false)
     private var calibrationProgress by mutableFloatStateOf(0f)
     private var calibrationStatusText by mutableStateOf("请将云台平稳静置，校准期间请勿触碰云台或操作应用")
-    private val scannedDevices = mutableStateListOf<ScannedItem>()
-
-    private var openScanAfterPerm = false
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         refreshPermissions()
-        if (openScanAfterPerm && hasBleScanPermissions()) {
-            openScanAfterPerm = false
-            startBleScanAndOpenDialog()
-        }
     }
 
     private val captureLauncher = registerForActivityResult(
@@ -140,14 +172,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             val svc = Intent(this, TrackerService::class.java).apply {
                 putExtra(TrackerService.EXTRA_RESULT_CODE, res.resultCode)
                 putExtra(TrackerService.EXTRA_RESULT_DATA, data)
-                val modelStr = when (selectedModelIndex) {
-                    0 -> "fear_yolo"
-                    1 -> "fear"
-                    2 -> "person"
-                    4 -> "nano"
-                    else -> "vit"
-                }
-                putExtra(TrackerService.EXTRA_MODEL_TYPE, modelStr)
+                putExtra(TrackerService.EXTRA_MODEL_TYPE, modelTypes[selectedModelIndex])
                 putExtra(TrackerService.EXTRA_TRACK_SPEED, trackSpeedIndex)
                 putExtra(TrackerService.EXTRA_SCENE_PRESET, scenePresetIndex)
                 putExtra(TrackerService.EXTRA_USE_NPU, useNpu)
@@ -177,10 +202,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         refreshPermissions()
         requestAllInitialPermissions()
 
-        // Auto-reconnect last gimbal on startup when enabled & BLE permission granted
-        if (autoReconnect && lastDeviceAddr.isNotEmpty() && !ble.isReady && hasBleScanPermissions()) {
-            ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })
-        }
+        lastDevice = ble.lastTarget()
 
         setContent {
             val dark = isSystemInDarkTheme()
@@ -201,6 +223,24 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+        foreground = true
+        val interactive = getSystemService(PowerManager::class.java).isInteractive
+        ble.setInBackground(!interactive)
+        // A package update with the screen off may resume and pause the activity
+        // before Compose draws the home page. Let the service restore the saved
+        // connection in that case, without a scan or a request to wake the screen.
+        val restore = !interactive && autoReconnect && lastDevice != null &&
+            ble.state.phase == ConnectionPhase.DISCONNECTED
+        if (blePermGranted && (ble.isReady || restore)) GimbalConnectionService.ensureStarted(this)
+        registerReceiver(bluetoothReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+    }
+
+    override fun onPause() {
+        foreground = false
+        ble.setInBackground(true)
+        unregisterReceiver(bluetoothReceiver)
+        ble.stopScan()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -227,14 +267,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             currentTab = 0
         }
 
-        // Safety timeout guard (25s) in case gimbal never emits completion telemetry
-        LaunchedEffect(isCalibrating) {
-            if (isCalibrating) {
-                delay(25_000L)
-                if (isCalibrating) {
-                    isCalibrating = false
-                    Toast.makeText(this@MainActivity, "云台校准超时，请检查云台状态", Toast.LENGTH_SHORT).show()
-                }
+        LaunchedEffect(currentTab, foreground, blePermGranted) {
+            if (foreground && blePermGranted && currentTab == 0) {
+                ble.startScan(automatic = true)
+            } else {
+                ble.stopScan()
             }
         }
 
@@ -332,82 +369,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 }
             }
 
-            // BLE scan picker inside Scaffold so MiuixPopupHost renders it
-            SuperDialog(
-                show = showScanDialog,
-                title = "选择 Osmo Mobile 云台",
-                summary = if (scannedDevices.isEmpty()) "正在扫描附近 BLE 设备（带 ★FFF0 优先）..." else "点击设备立即连接",
-                onDismissRequest = {
-                    showScanDialog = false
-                    ble.stopScan()
-                }
-            ) {
-                val maxListHeight = LocalConfiguration.current.screenHeightDp.dp * 0.45f
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = maxListHeight),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (lastDeviceAddr.isNotEmpty() && !bleReady) {
-                            item(key = "quick_reconnect") {
-                                Card(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    onClick = {
-                                        showScanDialog = false
-                                        ble.stopScan()
-                                        if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
-                                            Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-                                ) {
-                                    Text(
-                                        text = "快捷重连：${lastDeviceName.ifEmpty { "上次云台" }}",
-                                        fontSize = MiuixTheme.textStyles.body1.fontSize,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = lastDeviceAddr,
-                                        fontSize = MiuixTheme.textStyles.body2.fontSize,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                    )
-                                }
-                            }
-                        }
-                        items(scannedDevices, key = { it.device.address }) { item ->
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    showScanDialog = false
-                                    ble.connect(item.device)
-                                },
-                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-                            ) {
-                                Text(
-                                    text = "${if (item.hasFff0) "★[FFF0] " else ""}${item.name} (${item.rssi} dBm)",
-                                    fontSize = MiuixTheme.textStyles.body1.fontSize
-                                )
-                                Text(
-                                    text = item.device.address,
-                                    fontSize = MiuixTheme.textStyles.body2.fontSize,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    TextButton(
-                        text = "取消",
-                        onClick = {
-                            showScanDialog = false
-                            ble.stopScan()
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
+            ScanPickerDialog()
         }
 
             // Full-screen blocking calibration scrim (forbids any app interaction during calibration)
@@ -546,33 +508,46 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 18.dp),
+                                .padding(start = 18.dp, end = 108.dp, top = 18.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (bleReady) "云台已连接并就绪" else "点击连接 Osmo Mobile 云台",
+                                text = when {
+                                    connection.canTrack -> "云台已连接并就绪"
+                                    bleReady -> "云台已连接"
+                                    else -> "连接 Osmo Mobile 云台"
+                                },
                                 fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = if (bleReady) "可直接进入系统相机框选任意目标追踪" else "请打开云台电源并关闭 DJI Mimo 后点击扫描",
+                                text = when {
+                                    connection.canTrack -> "可进入系统相机框选目标追踪"
+                                    bleReady -> bleStateText
+                                    else -> "开启云台并退出 DJI Mimo，点击此处选择云台"
+                                },
                                 fontSize = 13.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                             Spacer(modifier = Modifier.height(22.dp))
                             Text(
-                                text = if (bleReady) "$bleDeviceName · MTU $bleMtu" else bleStateText,
+                                text = if (bleReady) bleDeviceName else bleStateText,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = MiuixTheme.colorScheme.onSurface
+                                color = MiuixTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
                     }
                 }
             }
 
-            // 1.5. Missing-permissions warning card on HomeTab
             val missingPerms = buildList {
                 if (!blePermGranted) add("蓝牙权限")
                 if (!overlayGranted) add("悬浮窗权限")
@@ -647,6 +622,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                                 1 -> "FEAR-XS"
                                 2 -> "Y11+Vit"
                                 4 -> "Nano v3"
+                                5 -> "Mimo"
                                 else -> "VitTrack"
                             },
                             fontSize = 22.sp,
@@ -666,7 +642,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         "云台设备",
                         if (bleReady) {
                             val fw = if (gimbalFirmware.isNotEmpty()) " · v$gimbalFirmware" else ""
-                            "$bleDeviceName ($bleDeviceAddr)$fw"
+                            "$bleDeviceName$fw"
                         } else {
                             "未连接"
                         }
@@ -685,7 +661,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     InfoRow(
                         "实时姿态",
                         if (bleReady) String.format(Locale.US, "Yaw %+.1f°  ·  Pitch %+.1f°  ·  Roll %+.1f°", yawVal, pitchVal, rollVal)
-                        else "等待云台四元数遥测 (0x04/0x05)"
+                        else "等待云台姿态"
                     )
                     Spacer(modifier = Modifier.height(14.dp))
                     InfoRow("机型与系统", "${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
@@ -725,7 +701,120 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         )
     }
 
-    // ---------------------------------------------------------------- Tab 1: 云台控制 (All reverse-engineered OM SE commands)
+    @Composable
+    private fun ScanPickerDialog() {
+        val searching = scan.state == ScanState.SEARCHING
+        val summaryText = when {
+            !blePermGranted || scan.state == ScanState.PERMISSION_REQUIRED -> "请允许蓝牙权限以搜索附近云台"
+            scan.state == ScanState.BLUETOOTH_OFF -> "蓝牙已关闭，请开启后重试"
+            scan.state == ScanState.FAILED -> "搜索失败，请稍后重试"
+            connection.busy -> connection.message
+            searching && scan.devices.isEmpty() -> "正在搜索附近的 Osmo Mobile 云台..."
+            scan.devices.isNotEmpty() -> "点击设备立即连接"
+            else -> "未发现云台，请开启云台并退出 DJI Mimo"
+        }
+        val windowHeight = LocalWindowInfo.current.containerSize.height
+        val maxListHeight = with(LocalDensity.current) { windowHeight.toDp() * 0.45f }
+
+        SuperDialog(
+            show = showNearby,
+            title = "选择 Osmo Mobile 云台",
+            summary = summaryText,
+            onDismissRequest = {
+                showNearby = false
+                ble.stopScan()
+            }
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxListHeight),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val saved = lastDevice
+                    if (saved != null && !bleReady && scan.devices.none { it.target.address == saved.address }) {
+                        item(key = "quick_reconnect") {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    showNearby = false
+                                    ble.stopScan()
+                                    ble.connect(saved)
+                                },
+                                insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                            ) {
+                                Text(
+                                    text = "快捷重连：${saved.label}",
+                                    fontSize = MiuixTheme.textStyles.body1.fontSize,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "上次成功连接的云台",
+                                    fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            }
+                        }
+                    }
+                    items(scan.devices, key = { it.target.address }) { item ->
+                        val target = item.target
+                        val active = target.address == connection.target?.address
+                        val info = buildList {
+                            if (target.code.isNotEmpty()) add("识别码 ${target.code}")
+                            if (item.lastUsed) add("上次连接")
+                            if (target.model == GimbalModel.OM6 || target.model == GimbalModel.OM7P) add("实验性兼容")
+                            add(item.signal)
+                        }
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                if (!(active && (bleReady || connection.busy))) {
+                                    showNearby = false
+                                    ble.stopScan()
+                                    ble.connect(target)
+                                }
+                            },
+                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = target.model.title + when {
+                                    active && bleReady -> "（已连接）"
+                                    active && connection.busy -> "（连接中）"
+                                    else -> ""
+                                },
+                                fontSize = MiuixTheme.textStyles.body1.fontSize,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = info.joinToString(" · "),
+                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(
+                        text = if (searching) "停止搜索" else "重新搜索",
+                        onClick = {
+                            if (searching) ble.stopScan() else triggerBleScan()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        text = "取消",
+                        onClick = {
+                            showNearby = false
+                            ble.stopScan()
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
 
     @Composable
     private fun GimbalTab(innerPadding: PaddingValues, scrollBehavior: ScrollBehavior) {
@@ -781,6 +870,20 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             Toast.makeText(this@MainActivity, "已发送回中指令", Toast.LENGTH_SHORT).show()
                         }
                     )
+                    if (connection.target?.model != GimbalModel.OMSE) {
+                        val destination = ShotOrientation.fromRoll(rollVal)?.opposite
+                        SuperArrow(
+                            title = "横竖拍切换",
+                            summary = when {
+                                !bleReady -> "连接云台后可旋转手机夹"
+                                connection.target?.model == GimbalModel.UNKNOWN -> "未识别的型号暂不支持切换"
+                                connection.switchingTo != null -> connection.message
+                                destination == null -> "请确认手机夹稳且云台已摆正"
+                                else -> "转为${destination.label}拍 · 旋转前会停止追踪"
+                            },
+                            onClick = { if (requireBle()) ble.switchOrientation() }
+                        )
+                    }
                 }
             }
 
@@ -925,9 +1028,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         summary = "请将云台平放静置后执行校准",
                         onClick = {
                             if (!requireBle() || isCalibrating) return@SuperArrow
-                            calibrationProgress = 0f
-                            calibrationStatusText = "正在等待云台响应校准指令..."
-                            isCalibrating = true
                             ble.startAutoCalibration()
                         }
                     )
@@ -944,7 +1044,7 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         title = "电机休眠",
                         summary = "临时关闭电机进入待机",
                         onClick = {
-                            if (!requireBle()) return@SuperArrow
+                            if (!requireBle(allowDuringRotation = true)) return@SuperArrow
                             ble.setMotorPower(false)
                             Toast.makeText(this@MainActivity, "已发送电机休眠", Toast.LENGTH_SHORT).show()
                         }
@@ -962,10 +1062,11 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         val sceneSummaries = listOf(
             "死区 3% · 缓入防抖，适合慢移与稳拍",
             "死区 2% · 均衡跟随，适合日常跟拍",
-            "死区 0.6% · 快速响应，适合运动主体",
+            "死区 0.6% · 快速响应，持续修正同向小幅偏差",
             "死区 1.5% · 精细重检，适合远距小目标"
         )
-        val modelOptions = listOf("YOLO11 + FEAR", "FEAR-XS", "YOLO11 + Vit", "VitTrack", "NanoTrack v3")
+        val modelOptions = listOf("YOLO11 + FEAR", "FEAR-XS", "YOLO11 + Vit", "VitTrack", "NanoTrack v3") +
+            if (mimoReady) "DJI Mimo（实验）" else "DJI Mimo · 导入 APK"
         val trackSpeedOptions = listOf("柔和", "标准", "灵敏")
 
         LazyColumn(
@@ -1013,14 +1114,28 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                 ) {
                     SuperDropdown(
                         title = "视觉追踪引擎",
-                        summary = "选择端侧目标追踪模型",
+                        summary = when {
+                            importingMimo -> "正在校验并导入 Mimo，请稍候"
+                            modelTypes[selectedModelIndex] == "mimo" -> "本地运行，使用 Mimo 自带的追踪与重识别"
+                            !mimoReady -> "可从原版 Mimo 2.13.0 APK 导入实验模型"
+                            else -> "选择端侧目标追踪模型"
+                        },
                         items = modelOptions,
                         selectedIndex = selectedModelIndex,
-                        onSelectedIndexChange = { idx -> selectedModelIndex = idx; savePrefs() }
+                        onSelectedIndexChange = { idx ->
+                            if (modelTypes[idx] == "mimo" && !mimoReady) {
+                                if (!importingMimo) selectMimo.launch(arrayOf("*/*"))
+                            } else {
+                                selectedModelIndex = idx
+                                savePrefs()
+                            }
+                        }
                     )
                     SuperDropdown(
                         title = "追踪响应速度",
-                        summary = "调节追踪跟随的灵敏度增益",
+                        summary = if (scenePresetIndex == 2 && trackSpeedIndex == 2)
+                            "提前显示移动目标的位置，云台每秒最多更新约 45 次"
+                        else "调节云台跟随目标的响应速度",
                         items = trackSpeedOptions,
                         selectedIndex = trackSpeedIndex,
                         onSelectedIndexChange = { idx -> trackSpeedIndex = idx; savePrefs() }
@@ -1036,13 +1151,13 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
                 ) {
-                    SuperSwitch(
+                    if (modelTypes[selectedModelIndex] != "mimo") SuperSwitch(
                         checked = useNpu,
                         onCheckedChange = { useNpu = it; savePrefs() },
                         title = "GPU 硬件加速 (Vulkan FP16)",
                         summary = "优先 Vulkan GPU 推理，自动回退 CPU"
                     )
-                    SuperSwitch(
+                    if (modelTypes[selectedModelIndex] != "mimo") SuperSwitch(
                         checked = useDeepReId,
                         onCheckedChange = { useDeepReId = it; savePrefs() },
                         title = "深度语义重检 (MobileNetV3)",
@@ -1051,14 +1166,15 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                     SuperSwitch(
                         checked = adaptiveFps,
                         onCheckedChange = { adaptiveFps = it; savePrefs() },
-                        title = "动态节拍 (30/60 fps 自适应)",
-                        summary = "慢移降 30 fps 省电，快移瞬切 60 fps"
+                        title = "动态节拍",
+                        summary = if (recordEcoMode) "运动敏捷＋灵敏档在移动时可提至 30 fps"
+                            else "慢移降至 30 fps，快移最高 60 fps"
                     )
                     SuperSwitch(
                         checked = recordEcoMode,
                         onCheckedChange = { recordEcoMode = it; savePrefs() },
                         title = "4K 录像节能模式",
-                        summary = "降至 22 fps 并降带宽，适合长时 4K60"
+                        summary = "降低抓屏带宽，稳定时以 22 fps 追踪"
                     )
                 }
             }
@@ -1186,26 +1302,24 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
                             savePrefs()
                         },
                         title = "自动重连云台",
-                        summary = "启动时自动重连，意外断连后自动恢复"
+                        summary = "意外断连后等待云台上线，恢复连接后需重新框选"
                     )
-                    if (bleReady) {
+                    if (connection.phase != ConnectionPhase.DISCONNECTED) {
                         SuperArrow(
-                            title = "断开当前云台",
-                            summary = "$bleDeviceName ($bleDeviceAddr)",
+                            title = if (bleReady) "断开当前云台" else "取消连接",
+                            summary = bleDeviceName,
                             onClick = { ble.disconnect() }
                         )
-                    } else if (lastDeviceAddr.isNotEmpty()) {
-                        SuperArrow(
-                            title = "重连上次云台",
-                            summary = "${lastDeviceName.ifEmpty { "Osmo Mobile" }} ($lastDeviceAddr)",
-                            onClick = {
-                                if (!hasBleScanPermissions()) {
-                                    requestBlePermissions()
-                                } else if (!ble.connectByAddress(lastDeviceAddr, lastDeviceName.ifEmpty { "Osmo Mobile" })) {
-                                    Toast.makeText(this@MainActivity, "请先开启系统蓝牙", Toast.LENGTH_SHORT).show()
+                    } else {
+                        lastDevice?.let { last ->
+                            SuperArrow(
+                                title = "重连上次云台",
+                                summary = last.label,
+                                onClick = {
+                                    if (hasBleScanPermissions()) ble.connect(last) else requestBlePermissions()
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -1246,18 +1360,20 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
     private fun loadPrefs() {
         val sp = getSharedPreferences("om_tracker_prefs", MODE_PRIVATE)
         scenePresetIndex = sp.getInt("scene_preset", 2).coerceIn(0, 3)
-        selectedModelIndex = sp.getInt("model_index_v3", 2).coerceIn(0, 4)
+        mimoReady = MimoBundle.ready(noBackupFilesDir)
+        val defaultModel = if (mimoReady) modelTypes.indexOf("mimo") else 2
+        selectedModelIndex = sp.getInt("model_index_v3", defaultModel).takeIf {
+            it in modelTypes.indices && (modelTypes[it] != "mimo" || mimoReady)
+        } ?: 2
         trackSpeedIndex = sp.getInt("track_speed", 2).coerceIn(0, 2)
         followSpeedIndex = sp.getInt("follow_speed", 2).coerceIn(0, 2)
         joystickSpeedIndex = sp.getInt("joystick_speed", 2).coerceIn(0, 2)
         useNpu = sp.getBoolean("use_vulkan_gpu", false)
         useDeepReId = sp.getBoolean("use_deep_reid", true)
-        recordEcoMode = sp.getBoolean("record_eco_v2", false)
-        adaptiveFps = sp.getBoolean("adaptive_fps_v2", false)
+        recordEcoMode = sp.getBoolean("record_eco_v2", sp.getBoolean("record_eco", false))
+        adaptiveFps = sp.getBoolean("adaptive_fps_v2", sp.getBoolean("adaptive_fps", false))
         autoReconnect = sp.getBoolean("auto_reconnect", true)
         hudModeIndex = sp.getInt("hud_mode", 0).coerceIn(0, 2)
-        lastDeviceAddr = sp.getString("last_dev_addr", "") ?: ""
-        lastDeviceName = sp.getString("last_dev_name", "") ?: ""
     }
 
     private fun savePrefs() {
@@ -1273,25 +1389,27 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             .putBoolean("adaptive_fps_v2", adaptiveFps)
             .putBoolean("auto_reconnect", autoReconnect)
             .putInt("hud_mode", hudModeIndex)
-            .putString("last_dev_addr", lastDeviceAddr)
-            .putString("last_dev_name", lastDeviceName)
             .apply()
     }
 
-    private fun requireBle(): Boolean {
+    private fun requireBle(allowDuringRotation: Boolean = false): Boolean {
         if (!bleReady) {
             Toast.makeText(this, "请先在主页连接 Osmo Mobile 云台", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        if (!allowDuringRotation && connection.switchingTo != null) {
+            Toast.makeText(this, "正在切换横竖拍，请稍候", Toast.LENGTH_SHORT).show()
             return false
         }
         return true
     }
 
     private fun triggerBleScan() {
-        if (hasBleScanPermissions()) {
-            startBleScanAndOpenDialog()
-        } else {
-            openScanAfterPerm = true
+        showNearby = true
+        if (!hasBleScanPermissions()) {
             requestBlePermissions()
+        } else if (scan.state != ScanState.SEARCHING || scan.customSearch) {
+            ble.startScan()
         }
     }
 
@@ -1301,21 +1419,14 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
             currentTab = 3
             return
         }
-        if (!bleReady) {
-            Toast.makeText(this, "提示：云台未连接，将仅预览视觉追踪框", Toast.LENGTH_SHORT).show()
+        if (!connection.canTrack) {
+            Toast.makeText(this, "云台追踪不可用，将仅预览视觉追踪框", Toast.LENGTH_SHORT).show()
         }
         // If TrackerService already holds an active MediaProjection, reuse it directly (no repeat screen-share popup!)
         if (TrackerService.isProjectionActive) {
             val svc = Intent(this, TrackerService::class.java).apply {
                 action = TrackerService.ACTION_RESUME_AND_UPDATE
-                val modelStr = when (selectedModelIndex) {
-                    0 -> "fear_yolo"
-                    1 -> "fear"
-                    2 -> "person"
-                    4 -> "nano"
-                    else -> "vit"
-                }
-                putExtra(TrackerService.EXTRA_MODEL_TYPE, modelStr)
+                putExtra(TrackerService.EXTRA_MODEL_TYPE, modelTypes[selectedModelIndex])
                 putExtra(TrackerService.EXTRA_TRACK_SPEED, trackSpeedIndex)
                 putExtra(TrackerService.EXTRA_SCENE_PRESET, scenePresetIndex)
                 putExtra(TrackerService.EXTRA_USE_NPU, useNpu)
@@ -1333,12 +1444,6 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         }
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         captureLauncher.launch(mpm.createScreenCaptureIntent())
-    }
-
-    private fun startBleScanAndOpenDialog() {
-        scannedDevices.clear()
-        ble.startScan()
-        showScanDialog = true
     }
 
     private fun refreshPermissions() {
@@ -1403,29 +1508,36 @@ class MainActivity : ComponentActivity(), GimbalBleClient.Listener {
         if (needed.isNotEmpty()) permLauncher.launch(needed.toTypedArray())
     }
 
-    override fun onScanDevice(device: BluetoothDevice, name: String, rssi: Int, hasFff0: Boolean) {
+    override fun onScanChanged(scan: ScanSnapshot) {
+        runOnUiThread { this.scan = scan }
+    }
+
+    override fun onStateChanged(state: ConnectionState) {
         runOnUiThread {
-            if (scannedDevices.none { it.device.address == device.address }) {
-                val item = ScannedItem(device, name, rssi, hasFff0)
-                if (hasFff0) scannedDevices.add(0, item) else scannedDevices.add(item)
+            val wasReady = bleReady
+            connection = state
+            if (state.ready) {
+                if (foreground && !wasReady && blePermGranted) GimbalConnectionService.ensureStarted(this)
+                lastDevice = state.target
+                showNearby = false
+            } else if (wasReady) {
+                batteryPct = -1
+                gimbalFirmware = ""
+                rollFineTuneSteps = 0
+                pitchLocked = false
+                spinShotEnabled = false
+                joystickInvertIndex = 0
+                joystickDirIndex = 1
+                if (!state.busy && foreground && currentTab == 0 && hasBleScanPermissions()) {
+                    ble.startScan(automatic = true)
+                }
             }
         }
     }
 
-    override fun onStateChanged(state: String, ready: Boolean, mtu: Int) {
+    override fun onOrientationResult(message: String) {
         runOnUiThread {
-            bleStateText = state
-            bleReady = ready
-            bleMtu = mtu
-            if (ready) {
-                bleDeviceName = ble.deviceName.ifEmpty { "Osmo Mobile" }
-                bleDeviceAddr = ble.deviceAddress.ifEmpty { "--" }
-                if (ble.deviceAddress.isNotBlank()) {
-                    lastDeviceAddr = ble.deviceAddress
-                    lastDeviceName = bleDeviceName
-                    savePrefs()
-                }
-            }
+            if (foreground) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         }
     }
 

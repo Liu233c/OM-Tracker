@@ -163,7 +163,7 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         if (!initialized) return null
         val t0 = System.nanoTime()
 
-        val minCrop = if (isSmallTarget) 140f else 32f
+        val minCrop = if (isSmallTarget) 140f * min(1f, searchScaleMul) else 32f
         val xFac = if (isSmallTarget) 4.8f else X_FACTOR
         val reqCropSize = max(minCrop, ceil(sqrt((bw * bh).toDouble())).toFloat() * xFac * searchScaleMul)
         val predCx = (cx + predDx).coerceIn(roi.left, roi.right)
@@ -209,7 +209,16 @@ class VitTrackTracker(ctx: Context, useNpu: Boolean = true) : VisualTracker {
         val score = res.score
         val predBox = res.box
 
-        if (score >= 0.30f) {
+        // Return the measured center even for weak candidates. LocalSearch
+        // checks it against the current frame before it can enter the history.
+        if (score in .24f..<.34f) {
+            stableHighConfFrames = 0
+            val x = predBox.centerX()
+            val y = predBox.centerY()
+            return VisualTracker.Result(RectF(x-bw/2, y-bh/2, x+bw/2, y+bh/2),
+                score, (System.nanoTime() - t0) * 1e-6f, res.peakMargin)
+        }
+        if (score >= .34f) {
             val jumpDist = hypot((predBox.centerX() - predCx).toDouble(), (predBox.centerY() - predCy).toDouble()).toFloat()
             val maxJump = if (isSmallTarget) max(110f, max(bw, bh) * 2.5f) else (max(bw, bh) * 0.85f + 24f)
             if (jumpDist <= maxJump || score >= 0.78f) {

@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="com.liu233.omtracker.MainActivity" android:enabled="${launcherEnabled}" />
+    </application>
+    <instrumentation
+        android:name="com.liu233.omtracker.MimoReplay"
+        android:targetPackage="${applicationId}" />
+</manifest>

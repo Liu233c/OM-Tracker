@@ -81,6 +81,71 @@ object BleDuml {
         }
     }
 
+    /** BLE notifications may split a DUML frame or contain several frames. */
+    class Decoder {
+        private var pending = ByteArray(0)
+
+        fun accept(chunk: ByteArray, onFrame: (Frame) -> Unit) {
+            val data = if (pending.isEmpty()) chunk else pending + chunk
+            var i = 0
+            fun u(offset: Int) = data[i + offset].toInt() and 0xff
+            while (i + 4 <= data.size) {
+                val length = u(1)
+                if (u(0) != MAGIC || length < HEADER_LEN + 2 || u(2) != VER_DEFAULT ||
+                    crc8(data, i, 3) != u(3)
+                ) { i++; continue }
+                if (i + length > data.size) break
+                val check = u(length - 2) or (u(length - 1) shl 8)
+                if (crc16(data, i, length - 2) != check) { i++; continue }
+                onFrame(Frame(u(4), u(5), u(6) or (u(7) shl 8), u(8), u(9), u(10),
+                    data.copyOfRange(i + HEADER_LEN, i + length - 2)))
+                i += length
+            }
+            pending = data.copyOfRange(i, data.size)
+        }
+    }
+
+    // Mimo's camera UI may stay portrait while the clamp is horizontal. On Mobile 7,
+    // roll near 180° and display rotation 0, +VOT X moves a static image up and
+    // +VOT Y moves it right. Compensate the display's rotation separately from roll.
+    fun autoVotAxis(
+        model: GimbalModel?, mount: Int, displayRotation: Int, portraitBuffer: Boolean = displayRotation % 2 == 0
+    ): Int {
+        if (mount !in 3..4) return mount
+        if (model != GimbalModel.OM7) {
+            // Upstream landscape fix for cameras whose display buffer stays portrait.
+            return if (!portraitBuffer) mount else if (mount == 4) 1 else 2
+        }
+        return when ((displayRotation + if (mount == 3) 2 else 0) and 3) {
+            0 -> 1
+            1 -> 3
+            2 -> 2
+            else -> 4
+        }
+    }
+
+    // Yaw is firmware X with a landscape clamp, Y with a portrait clamp.
+    // mapVotBox swaps X/Y for modes 1 and 2, including a portrait-locked camera UI.
+    fun yawUsesScreenX(mount: Int, axis: Int): Boolean = (mount in 3..4) == (axis in 3..4)
+
+    // In landscape a rightward pan corresponds to increasing firmware X. In
+    // portrait it corresponds to decreasing firmware Y. Match mapVotBox below.
+    fun positivePanRight(mount: Int, axis: Int): Boolean =
+        if (mount in 3..4) axis == 1 || axis == 3 else axis == 1 || axis == 4
+
+    // The firmware consumes a landscape reference frame regardless of phone orientation.
+    inline fun mapVotBox(
+        axis: Int, x: Float, y: Float, width: Float, height: Float,
+        send: (Float, Float, Float, Float) -> Unit
+    ) {
+        when (axis) {
+            1 -> send(y, 1f - x, height, width)
+            2 -> send(1f - y, x, height, width)
+            3 -> send(x, y, width, height)
+            4 -> send(1f - x, 1f - y, width, height)
+        }
+    }
+
     fun buildVotPayload(
         timestampUs: Long, imgW: Int, imgH: Int,
         valid: Boolean, cx: Float, cy: Float, w: Float, h: Float
@@ -141,7 +206,7 @@ object BleDuml {
         val y = bb.float
         val z = bb.float
         val norm = sqrt((w * w + x * x + y * y + z * z).toDouble())
-        if (norm < 0.8 || norm > 1.2) return null
+        if (!norm.isFinite() || norm < 0.8 || norm > 1.2) return null
         val yaw = Math.toDegrees(atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z)))
         val sinp = (2.0 * (w * y - z * x)).coerceIn(-1.0, 1.0)
         val pitch = Math.toDegrees(asin(sinp))

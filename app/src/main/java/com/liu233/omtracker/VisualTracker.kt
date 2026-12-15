@@ -4,7 +4,10 @@ import android.graphics.RectF
 import java.nio.ByteBuffer
 
 interface VisualTracker {
-    data class Result(val box: RectF, val score: Float, val inferMs: Float, val peakMargin: Float = 0f)
+    data class Result(
+        val box: RectF, val score: Float, val inferMs: Float, val peakMargin: Float = 0f,
+        val corroborated: Boolean = false
+    )
 
     val name: String
 
